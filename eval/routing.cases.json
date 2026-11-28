@@ -1,0 +1,22 @@
+[
+  { "input": "你好", "expect": "chat" },
+  { "input": "在吗", "expect": "chat" },
+  { "input": "谢谢啦", "expect": "chat" },
+  { "input": "早上好，辛苦了", "expect": "chat" },
+  { "input": "今天天气不错", "expect": "chat" },
+  { "input": "Fastify 和 NestJS 有什么区别", "expect": "knowledge" },
+  { "input": "LangGraph 的 checkpoint 是什么", "expect": "knowledge" },
+  { "input": "为什么 Redis 是单线程还这么快", "expect": "knowledge" },
+  { "input": "SSE 怎么发心跳", "expect": "knowledge" },
+  { "input": "RAG 的 rerank 怎么做", "expect": "knowledge" },
+  { "input": "帮我个登录页改成暗色主题", "expect": "task" },
+  { "input": "新增一个批量导入接口", "expect": "task" },
+  { "input": "重构一下这段代码", "expect": "task" },
+  { "input": "修复首页白屏问题", "expect": "task" },
+  { "input": "做一个审批卡片组件", "expect": "task" },
+  { "input": "部署到测试环境", "expect": "task" },
+  { "input": "记住我用 Vue3", "expect": "memory" },
+  { "input": "以后都用中文回答我", "expect": "memory" },
+  { "input": "记一下我在合肥", "expect": "memory" },
+  { "input": "别再提微前端了", "expect": "memory" }
+]

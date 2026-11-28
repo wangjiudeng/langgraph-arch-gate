@@ -51,6 +51,60 @@ domain/ 状态与类型：不依赖任何层
 
 依赖严格单向：上层引下层，下层不回头。换框架只动 `graph/`，换存储只动 `infra/checkpointer.ts`。
 
+## v1.1：从「状态机」升级成可用的 Agent 后端
+
+v1 只有图和闸门，v1.1 补上了真实应用需要的四块：路由、分层记忆、模型接入、HTTP/SSE 服务。
+
+| 能力 | 代码位置 | 关键设计 |
+|---|---|---|
+| 三层路由 | `src/routing/` | 规则 → 模型分类 → 阈值兜底；标签只有 chat / knowledge / task / memory |
+| 分层记忆 | `src/memory/` | 工作记忆 + 结构化摘要（目标/已确认/未解决/涉及文件）+ 长期偏好；**按 token 水位压缩，不按轮次** |
+| 模型接入 | `src/llm/` | `Mock` 与 `OpenAI 兼容`双实现，无 Key 自动降级，永不启动失败 |
+| 服务端 | `server/` | Fastify + SSE，端点 `/api/chat`、`/api/gate/:threadId`、`/api/memory/:sessionId` |
+
+### 启动并实测
+
+```bash
+npm run dev:server        # 默认 3001
+
+curl -s http://127.0.0.1:3001/api/health
+curl -N -X POST http://127.0.0.1:3001/api/chat \
+  -H 'content-type: application/json' \
+  -d '{"sessionId":"demo","message":"记住我用 Vue3 写前端"}'
+```
+
+返回的事件流（真实输出）：
+
+```
+event: session    {"sessionId":"demo","threadId":"demo","traceId":"..."}
+event: route      {"label":"memory","confidence":0.95,"source":"rule"}
+event: text-delta {"delta":"好的，记下了：我用 "}
+event: memory     {"written":[{"key":"pref.framework.vue","value":"..."}]}
+event: done       {"usage":{"level":"green","ratio":0.069}}
+```
+
+需求类消息会自动切到 `task` 路由并停在闸门：
+
+```
+event: route  {"label":"task","confidence":0.92}
+event: gate   {"threadId":"...","plan":"...","items":[通过/驳回]}
+# 审批通过：POST /api/gate/:threadId  {"approved":true,"comment":"同意"}
+event: done   {"approved":true,"revision":0}
+```
+
+### 接真实大模型
+
+代码已接好，填环境变量即生效，支持任何 OpenAI 兼容端点（DeepSeek / 豆包 / 智谱 / Moonshot / OpenAI）：
+
+```bash
+LLM_API_KEY=sk-xxx \
+LLM_BASE_URL=https://api.deepseek.com/v1 \
+LLM_MODEL=deepseek-chat \
+npm run dev:server
+```
+
+不填 Key 走 Mock，全链路照样跑通；真模型失败会自动降级 Mock 并标记 `degraded: true`，不会 500。
+
 ## 快速开始
 
 ```bash

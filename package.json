@@ -1,24 +1,27 @@
 {
   "name": "langgraph-arch-gate",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "demo": "tsx src/cli/demo.ts",
     "verify": "tsx src/cli/verify.ts",
-    "test": "node --import tsx --test tests/graph.test.ts",
+    "dev:server": "tsx server/index.ts",
+    "test": "node --import tsx --test tests/graph.test.ts tests/routing.test.ts tests/memory.test.ts tests/server.test.ts",
     "typecheck": "tsc --noEmit",
+    "eval:router": "tsx src/cli/eval-router.ts",
     "ci": "npm run typecheck && npm test"
   },
   "dependencies": {
-    "@langchain/langgraph": "^0.2.0"
+    "@langchain/langgraph": "^0.2.0",
+    "fastify": "^5.12.8"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
   },
-  "description": "把 AI 交付流水线的架构评审做成可暂停、可恢复、可追溯的 LangGraph 工作流",
+  "description": "带分层记忆与人工闸门的 Agent 交付闭环（LangGraph + Fastify + SSE）",
   "license": "MIT",
   "author": {
     "name": "王九登",
@@ -43,5 +46,6 @@
   ],
   "engines": {
     "node": ">=20"
-  }
+  },
+  "main": "server/index.ts"
 }
