@@ -105,6 +105,34 @@ npm run dev:server
 
 不填 Key 走 Mock，全链路照样跑通；真模型失败会自动降级 Mock 并标记 `degraded: true`，不会 500。
 
+## v1.2：前端闭环（Vite + Vue3 + TS）
+
+![闸门卡片](docs/screenshots/gate-card.png)
+
+浏览器里能真的点一次「通过 / 驳回」，这套东西才算闭环。三个关键实现：
+
+- **事件渲染注册表** `web/src/events/registry.ts`：`event → renderer` 映射，加一个新事件只加一行，主流程不动。
+- **手写 SSE 解析** `web/src/api/sse.ts`：`EventSource` 只支持 GET，我们要 POST 带 body，所以用 `fetch + ReadableStream`，按空行切帧、按 `event:` / `data:` 提取、客户端序号去重。
+- **审批卡状态机** `pending → submitting → approved/rejected`：提交时按钮置灰防重复，驳回不写理由直接拦。
+
+| 前端文件 | 职责 |
+|---|---|
+| `web/src/store/session.ts` | 全部事件处理器 + 动作（发送、审批、刷记忆、删偏好） |
+| `web/src/components/GateCard.vue` | 方案正文 + 意见输入 + 通过/驳回 |
+| `web/src/components/MemoryPanel.vue` | 会话摘要 + 长期偏好，可逐条删除 |
+| `web/src/components/ToolStatus.vue` | 路由标签、置信度、上下文水位、压缩步骤 |
+
+启动（两个终端）：
+
+```bash
+npm run dev:server   # 3001
+npm run dev:web      # 5173，/api 自动代理到 3001
+```
+
+打开 `http://localhost:5173`，输入「把登录页改成暗色主题」，就会看到闸门卡片；点「通过并落盘」，`docs/plan.md` 才会写。
+
+![记忆面板](docs/screenshots/memory-panel.png)
+
 ## 快速开始
 
 ```bash
@@ -142,7 +170,10 @@ src/
 ├── graph/     # nodes/*.ts, edges.ts, builder.ts
 ├── cli/       # demo.ts / verify.ts
 └── index.ts
-tests/         # graph.test.ts（node:test）
+server/        # Fastify + SSE 端点
+web/           # Vite + Vue3 前端
+eval/          # 路由评估集（20 条）
+tests/         # 四组测试：graph / routing / memory / server
 docs/          # architecture.md（设计说明）
 ```
 

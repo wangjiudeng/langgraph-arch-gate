@@ -1,0 +1,253 @@
+/**
+ * 会话状态：一个 reactive 单例，组件只读它、只调动作。
+ * 事件进来先过 registry，再改状态——渲染逻辑不写在流解析里。
+ */
+import { reactive } from "vue";
+import { dispatch, register } from "../events/registry";
+import { postStream } from "../api/sse";
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  streaming: boolean;
+}
+
+export interface GateState {
+  threadId: string;
+  plan: string;
+  revision: number;
+  items: Array<{ id: string; label: string }>;
+  status: "pending" | "submitting" | "approved" | "rejected" | "closed";
+  comment: string;
+  error?: string;
+}
+
+export interface FactView {
+  key: string;
+  value: string;
+  confidence: number;
+}
+
+export const state = reactive({
+  sessionId: `web-${Date.now().toString(36)}`,
+  messages: [] as ChatMessage[],
+  route: null as null | { label: string; confidence: number; low: boolean; reason: string },
+  gate: null as GateState | null,
+  facts: [] as FactView[],
+  summary: null as null | { goal: string; decisions: string[]; open: string[]; files: string[] },
+  usage: null as null | { level: string; ratio: number; total: number; budget: number; steps: string[] },
+  connected: false,
+  sending: false,
+  lastError: "",
+  provider: "unknown",
+});
+
+let seqInRun = 0;
+
+function uid(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function lastAssistant(): ChatMessage | undefined {
+  for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+    const m = state.messages[i];
+    if (m && m.role === "assistant") return m;
+  }
+  return undefined;
+}
+
+/* ---------- 事件渲染器（唯一的"事件 → 状态"映射处） ---------- */
+
+register("session", (data) => {
+  state.connected = true;
+  if (typeof data.threadId === "string") state.sessionId = data.threadId;
+});
+
+register("route", (data) => {
+  state.route = {
+    label: String(data.label ?? ""),
+    confidence: Number(data.confidence ?? 0),
+    low: Boolean(data.low),
+    reason: String(data.reason ?? ""),
+  };
+  if (state.route.label === "task") {
+    const m = lastAssistant();
+    if (m && m.text === "") m.text = "正在扫描仓库、产出架构方案…";
+  }
+});
+
+register("text-delta", (data) => {
+  const m = lastAssistant();
+  if (!m) return;
+  const delta = String(data.delta ?? "");
+  m.text = m.text.startsWith("正在扫描仓库") ? delta : m.text + delta;
+  m.streaming = true;
+});
+
+register("tool", (data) => {
+  const m = lastAssistant();
+  if (!m) return;
+  const name = String(data.name ?? "tool");
+  const status = String(data.status ?? "running");
+  m.text += `\n\n[工具] ${name} · ${status}`;
+});
+
+register("gate", (data) => {
+  const threadId = String(data.threadId ?? state.sessionId);
+  state.gate = {
+    threadId,
+    plan: String(data.plan ?? ""),
+    revision: Number(data.revision ?? 0),
+    items: Array.isArray(data.items) ? (data.items as GateState["items"]) : [],
+    status: "pending",
+    comment: "",
+  };
+  state.sending = false;
+  const m = lastAssistant();
+  if (m) {
+    m.streaming = false;
+    if (m.text.startsWith("正在扫描仓库")) m.text = "方案已就绪，等待你确认。";
+  }
+});
+
+register("memory", (data) => {
+  const written = Array.isArray(data.written) ? (data.written as FactView[]) : [];
+  for (const f of written) {
+    const hit = state.facts.find((x) => x.key === f.key);
+    if (hit) hit.value = f.value;
+    else state.facts.push(f);
+  }
+});
+
+register("done", (data) => {
+  state.sending = false;
+  state.connected = false;
+  const usage = data.usage as
+    | { level?: string; ratio?: number; total?: number; budget?: number; steps?: string[] }
+    | undefined;
+  if (usage?.level) {
+    state.usage = {
+      level: usage.level,
+      ratio: Number(usage.ratio ?? 0),
+      total: Number(usage.total ?? 0),
+      budget: Number(usage.budget ?? 0),
+      steps: Array.isArray(usage.steps) ? usage.steps : [],
+    };
+  }
+  const m = lastAssistant();
+  if (m) m.streaming = false;
+
+  const approved = data.approved;
+  if (typeof approved === "boolean" && state.gate) {
+    state.gate.status = approved ? "approved" : "rejected";
+    setTimeout(() => {
+      if (state.gate?.status === "approved") state.gate = null;
+    }, 3000);
+  }
+});
+
+register("error", (data) => {
+  const message = String(data.message ?? "未知错误");
+  state.lastError = message;
+  if (data.degraded) {
+    const m = lastAssistant();
+    if (m) m.text += `\n\n[降级] 模型调用失败，已切换 Mock：${message}`;
+    return;
+  }
+  state.sending = false;
+  const m = lastAssistant();
+  if (m) m.streaming = false;
+});
+
+/* ---------- 动作 ---------- */
+
+const handlers = {
+  onEvent: (event: string, data: Record<string, unknown>, seq: number) => {
+    dispatch(event, data, { seq });
+  },
+  onError: (err: unknown) => {
+    state.sending = false;
+    state.connected = false;
+    state.lastError = err instanceof Error ? err.message : String(err);
+    const m = lastAssistant();
+    if (m) {
+      m.streaming = false;
+      if (m.text === "") m.text = "连接中断，可点「重发」再试一次。";
+    }
+  },
+};
+
+export async function sendMessage(text: string): Promise<void> {
+  const trimmed = text.trim();
+  if (!trimmed || state.sending) return;
+  state.sending = true;
+  state.lastError = "";
+  seqInRun = 0;
+
+  state.messages.push({ id: uid(), role: "user", text: trimmed, streaming: false });
+  state.messages.push({ id: uid(), role: "assistant", text: "", streaming: true });
+
+  await postStream(
+    "/api/chat",
+    { sessionId: state.sessionId, userId: "local-user", message: trimmed },
+    handlers,
+  );
+}
+
+export async function submitGate(approved: boolean, comment = ""): Promise<void> {
+  const gate = state.gate;
+  if (!gate || gate.status === "submitting") return;
+  if (!approved && comment.trim().length < 2) {
+    gate.error = "驳回必须写清理由（至少 2 个字）";
+    return;
+  }
+
+  gate.status = "submitting";
+  gate.error = "";
+  state.sending = true;
+  state.messages.push({ id: uid(), role: "assistant", text: "", streaming: true });
+
+  await postStream(`/api/gate/${encodeURIComponent(gate.threadId)}`, { approved, comment }, handlers);
+
+  if (state.gate && state.gate.status === "submitting") {
+    state.gate.status = "pending"; // 恢复失败时允许重试
+    state.sending = false;
+  }
+}
+
+export async function refreshMemory(): Promise<void> {
+  try {
+    const res = await fetch(`/api/memory/${encodeURIComponent(state.sessionId)}`);
+    if (!res.ok) return;
+    const body = (await res.json()) as {
+      facts: FactView[];
+      summary: { goal: string; decisions: string[]; open: string[]; files: string[] };
+    };
+    state.facts = body.facts ?? [];
+    state.summary = body.summary ?? null;
+  } catch {
+    // 记忆面板失败不影响聊天
+  }
+}
+
+export async function deleteFact(key: string): Promise<void> {
+  await fetch(`/api/memory/${encodeURIComponent(state.sessionId)}/facts/${encodeURIComponent(key)}`, {
+    method: "DELETE",
+  });
+  state.facts = state.facts.filter((f) => f.key !== key);
+}
+
+export async function loadHealth(): Promise<void> {
+  try {
+    const res = await fetch("/api/health");
+    const body = (await res.json()) as { provider?: string };
+    state.provider = body.provider ?? "unknown";
+  } catch {
+    state.provider = "离线";
+  }
+}
+
+export function resetGate(): void {
+  state.gate = null;
+}
