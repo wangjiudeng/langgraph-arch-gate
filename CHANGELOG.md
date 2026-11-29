@@ -2,6 +2,40 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
+## [1.4.0] - 2026-11-29
+
+补齐「能被别人接手用」和「RAG 追问答得上」：设置页热切换模型、长期记忆人工编辑、混合检索。
+
+### Added
+
+- `src/config/settings.ts`：模型配置落 `.data/settings.json`，`resolveProvider()` 优先级 = 界面设置 > 环境变量 > Mock
+- `GET /api/settings` / `PUT /api/settings`：保存即热切换，接口只回打码 key，`clearKey` 才清空
+- `POST /api/settings/test`：真调一次模型；Mock 模式明确返回「没真调模型」，不假装连通
+- `GET/POST /api/memory/facts`、`PUT/DELETE /api/memory/facts/:key`：长期记忆全量增删改
+- `patchFact()`：改内容走版本化，只改 `pinned`/`tags` 是元数据修正（不产生无意义版本）
+- `src/rag/chunk.ts`：按 Markdown 标题切块，段落优先、超长再切
+- `src/rag/bm25.ts`：中文 2-gram + 英文词，标准 BM25（k1=1.5, b=0.75）
+- `src/rag/index.ts`：精确通道（强标识符）+ BM25 → RRF → 启发式重排 → 相关度门槛
+- `GET /api/rag/search` / `GET /api/rag/stats`
+- 装配新增 `ragHits`：检索片段进 system【检索到的项目资料】，与工具结果共用 `tools` 配额，水位红了先砍（`trim-rag`）
+- 新增 SSE 事件 `rag`；`done.rag` 回报注入段数与 top1 出处
+- `web/src/components/SettingsDrawer.vue`：模型接入 + 长期记忆表格（可改内容 / tags / 硬约束 / 删除 / 新增）
+- `docs/rag-and-kg.md`：存几份、七段链路、优缺点、RAG vs KG/GraphRAG 的取舍
+- `tests/rag.test.ts`（7 条）、`tests/settings.test.ts`（5 条）
+
+### Changed
+
+- 主面板去掉「会话摘要」与「长期偏好」两块：短期记忆只展示水位与压缩步骤，长期记忆移入设置页
+- 相关度判定由「分数阈值」改为 `coverage ≥ 0.28` 或强标识符命中 ≥ 50%
+- 打分改为可解释加权：`coverage 0.5 + 标题覆盖 0.2 + 强标识符 0.2 + RRF 0.05 + BM25 0.05`
+- `usage` 事件补 `total` 字段（前端水位此前显示 0）
+- 测试 26 → **38 条**
+
+### Fixed
+
+- `patchFact()` 版本化时若直接展开旧记录，新记录会继承 `supersededById`，改一次就查不到——改为逐字段重建
+- 提供了预加载索引时，`ensureRag()` 不再扫盘覆盖（否则测试语料被 docs 冲掉）
+
 ## [1.3.0] - 2026-11-29
 
 记忆分层重做，对齐面经高频口径（短期上下文 / 任务状态 / 长期记忆三层）。

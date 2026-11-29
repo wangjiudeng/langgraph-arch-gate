@@ -6,11 +6,13 @@ import {
   refreshMemory,
   loadHealth,
   resetGate,
+  openSettings,
 } from "./store/session";
 import MessageBubble from "./components/MessageBubble.vue";
 import GateCard from "./components/GateCard.vue";
 import ToolStatus from "./components/ToolStatus.vue";
 import MemoryPanel from "./components/MemoryPanel.vue";
+import SettingsDrawer from "./components/SettingsDrawer.vue";
 
 const input = ref("");
 const list = ref<HTMLElement | null>(null);
@@ -57,9 +59,12 @@ onMounted(() => {
       <div class="brand">
         <span class="dot" />
         <strong>架构闸门</strong>
-        <span class="muted">Agent 交付闭环 · v1.3</span>
+        <span class="muted">Agent 交付闭环 · v1.4</span>
       </div>
-      <ToolStatus />
+      <div class="top-actions">
+        <ToolStatus />
+        <button class="ghost" @click="openSettings">设置</button>
+      </div>
     </header>
 
     <main class="main">
@@ -92,5 +97,7 @@ onMounted(() => {
 
       <MemoryPanel />
     </main>
+
+    <SettingsDrawer />
   </div>
 </template>

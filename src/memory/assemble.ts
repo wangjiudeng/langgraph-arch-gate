@@ -35,12 +35,20 @@ export const DEFAULT_BUDGET: Budget = { contextWindow: 8192, safety: 0.7 };
 
 export type Level = "green" | "yellow" | "orange" | "red";
 
+export interface RagSnippet {
+  doc: string;
+  heading: string;
+  text: string;
+}
+
 export interface AssembleInput {
   system: string;
   turns: Turn[];
   summary: EpisodicSummary;
   facts: Fact[];
   toolResults?: string[];
+  /** RAG 检索回来的片段：和工具结果同属"外部注入材料"，共用 tools 段配额 */
+  ragHits?: RagSnippet[];
   taskState?: TaskState;
   budget?: Partial<Budget>;
   now?: number;
@@ -59,6 +67,8 @@ export interface Assembled {
   summary: EpisodicSummary;
   turns: Turn[];
   facts: Fact[];
+  /** 实际注入的检索片段（压缩后），给 done 事件报指标用 */
+  rag: RagSnippet[];
   memoryStat: MemoryUsageStat;
 }
 
@@ -128,8 +138,15 @@ function composeSystem(
   facts: Fact[],
   summary: EpisodicSummary,
   taskState: TaskState | undefined,
+  ragHits: RagSnippet[],
 ): string {
   const parts = [base.trim()];
+  if (ragHits.length > 0) {
+    const blocks = ragHits.map(
+      (h) => `- 《${h.doc}》${h.heading}：${h.text.replace(/\s+/g, " ").slice(0, 400)}`,
+    );
+    parts.push(`【检索到的项目资料（引用要标出处，别凭记忆编）】\n${blocks.join("\n")}`);
+  }
   if (facts.length > 0) {
     const pinned = facts.filter((f) => f.pinned);
     const rest = facts.filter((f) => !f.pinned);
@@ -167,8 +184,12 @@ export function assembleMemory(input: AssembleInput): Assembled {
   let facts = picked.kept;
   let summary: EpisodicSummary = { ...input.summary };
   let tools = [...(input.toolResults ?? [])];
+  let rag = [...(input.ragHits ?? [])];
   let turns = takeRecentTurns(input.turns, window * QUOTA.turns);
   const steps: string[] = [];
+
+  const ragTokens = (): number =>
+    estimateTokens(rag.map((h) => `${h.doc}${h.heading}${h.text}`).join(" "));
 
   if (picked.dropped > 0) steps.push("retrieve-top-k");
 
@@ -177,7 +198,7 @@ export function assembleMemory(input: AssembleInput): Assembled {
     summary = trimSummary(summary);
     steps.push("trim-summary:quota");
   }
-  if (estimateTokens(tools.join("")) > window * QUOTA.tools) {
+  if (estimateTokens(tools.join("")) + ragTokens() > window * QUOTA.tools) {
     tools = tools.map(summarizeToolResult);
     steps.push("tool-summarize:quota");
   }
@@ -187,7 +208,7 @@ export function assembleMemory(input: AssembleInput): Assembled {
       system: estimateTokens(input.system),
       facts: estimateTokens(facts.map((f) => `${f.key}${f.value}`).join(" ")),
       summary: summaryTokens(summary),
-      tools: estimateTokens(tools.join(" ")),
+      tools: estimateTokens(tools.join(" ")) + ragTokens(),
       turns: turns.reduce((n, t) => n + t.tokens, 0),
     };
     const total = Object.values(sections).reduce((a, b) => a + b, 0) + reserve;
@@ -202,7 +223,13 @@ export function assembleMemory(input: AssembleInput): Assembled {
   let guard = 0;
   while (m.ratio > 0.75 && guard < 12) {
     guard += 1;
-    if (tools.some((t) => !t.includes(SUMMARY_MARK))) {
+    if (rag.some((h) => h.text.length > 160)) {
+      // 最便宜的一级：检索材料只留最相关的一条，砍到 160 字，不动对话和摘要
+      rag = rag
+        .slice(0, 1)
+        .map((h) => ({ ...h, text: h.text.slice(0, 160) }));
+      steps.push("trim-rag");
+    } else if (tools.some((t) => !t.includes(SUMMARY_MARK))) {
       tools = tools.map(summarizeToolResult);
       steps.push("tool-summarize");
     } else if (turns.length > 2) {
@@ -245,7 +272,7 @@ export function assembleMemory(input: AssembleInput): Assembled {
   }
 
   const messages: LlmMessage[] = [
-    { role: "system", content: composeSystem(input.system, facts, summary, input.taskState) },
+    { role: "system", content: composeSystem(input.system, facts, summary, input.taskState, rag) },
     ...turns.map<LlmMessage>((t) => ({ role: t.role, content: t.content })),
   ];
 
@@ -267,6 +294,7 @@ export function assembleMemory(input: AssembleInput): Assembled {
     summary,
     turns,
     facts,
+    rag,
     memoryStat,
   };
 }

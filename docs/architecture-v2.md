@@ -259,7 +259,23 @@ interface LlmProvider {
 
 - `MockProvider`：规则生成，默认启用，保证 `git clone` 后无 key 可跑全链路。
 - `OpenAICompatProvider`：`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`，走 `/v1/chat/completions`，兼容 DeepSeek、豆包、智谱等。
-- 选择逻辑：有 key 且 `provider=auto` → 用真模型；调用失败（超时/429/5xx）→ 单次降级 Mock 并在事件里标 `degraded: true`，不向用户报错。
+- 选择逻辑：**界面设置 > 环境变量 > Mock**。设置页保存即热切换（`PUT /api/settings` 后用新配置重建 provider），不用重启进程；调用失败（超时/429/5xx）→ 单次降级 Mock 并在事件里标 `degraded: true`，不向用户报错。
+- key 只落本机 `.data/settings.json`，`GET /api/settings` 只回 `sk-****1234` 打码值；前端不回传明文，传空字符串表示"保持不变"。
+- 没有 key 时 `/api/settings/test` 明确返回「当前是 Mock，没真调模型」，不假装连通。
+
+### 7.1 检索（RAG，v1.4）
+
+```
+query → 精确通道（强标识符：含数字/连字符/长度≥6）┐
+                                                  ├→ RRF 融合 → 启发式重排 → 门槛(cov≥0.28) → 按预算注入
+query → BM25（中文 2-gram + 英文词）              ┘
+```
+
+- 不引向量库/embedding：没 key 就没有 embedding，假向量是自欺。融合逻辑里留 `VectorChannel` 位，接入后不改上层。
+- 融合用 RRF 而非分数加权：BM25 分值域 0~20、余弦 0~1，直接加会被一个通道单方面带偏。
+- 门槛判定在检索层（`relevant` 标记），不在装配层：**没够格就当没查到**，不许拿"词面沾边"当依据。
+- 注入片段与工具结果共用 `tools` 段配额，水位红了第一刀砍它（`trim-rag`，最便宜的一级）。
+- 完整取舍见 [`rag-and-kg.md`](rag-and-kg.md)（存几份、七段链路、优缺点、什么时候上 KG/GraphRAG）。
 
 **这是 v2 最重要的工程约束：没有 API Key 也能演示，有 Key 才是产线形态。**
 
@@ -271,8 +287,16 @@ interface LlmProvider {
 |---|---|---|---|
 | POST | `/api/chat` | 发消息，返回 SSE 流 | body: `{sessionId, userId, message}` |
 | POST | `/api/gate/:threadId` | 审批结果，恢复图 | body: `{approved, comment}`，返回 SSE |
-| GET | `/api/memory/:sessionId` | 查看摘要与偏好 | 供前端记忆面板 |
-| DELETE | `/api/memory/:sessionId/facts/:key` | 删除某条长期记忆 | 用户可控记忆，加分点 |
+| GET | `/api/memory/:sessionId` | 查看任务状态 / 偏好 / 决策 | 供右侧运行状态面板 |
+| GET | `/api/memory/facts` | 全量 active 长期偏好 | 设置页表格用，不走检索打分 |
+| POST | `/api/memory/facts` | 新增一条偏好 | `{key, value, tags?, pinned?}` |
+| PUT | `/api/memory/facts/:key` | 改内容 / tags / 硬约束 | 改内容走版本化，改标记原地动 |
+| DELETE | `/api/memory/facts/:key` | 删除某条长期记忆 | 用户可控记忆，加分点 |
+| GET | `/api/settings` | 读模型配置（打码） | 含 `active` 当前生效 provider |
+| PUT | `/api/settings` | 保存并热切换 | 空 `apiKey` 表示不改 |
+| POST | `/api/settings/test` | 真调一次模型 | Mock 时明确返回未连通 |
+| GET | `/api/rag/search` | 混合检索 | `q`、`topK`，返回 score 与 signals |
+| GET | `/api/rag/stats` | 索引规模 | 文档数 / 块数 / 目录 |
 | GET | `/api/health` | 健康检查 | 返回 provider、版本 |
 
 ### SSE 事件协议
@@ -284,7 +308,8 @@ interface LlmProvider {
 | `tool` | `{name, status: running\|ok\|error, args?}` | 工具状态条 |
 | `gate` | `{threadId, plan, items[]}` | 渲染审批卡，等用户点 |
 | `memory` | `{written: Fact[]}` | 记忆面板闪一下新增 |
-| `done` | `{usage, ms}` | 收尾、解锁输入 |
+| `rag` | `{doc, heading, score, injected}` | 只在真命中时出现，面板显示出处 |
+| `done` | `{usage, memory, rag, ms}` | 收尾、解锁输入；带水位与两个指标 |
 | `error` | `{code, message, degraded?}` | 提示并允许重试 |
 
 心跳：每 20s 一条注释行 `: ping`。响应头必须 `Cache-Control: no-cache`、`X-Accel-Buffering: no`。

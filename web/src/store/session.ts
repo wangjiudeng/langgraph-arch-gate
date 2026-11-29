@@ -29,6 +29,30 @@ export interface FactView {
   confidence: number;
   version?: number;
   pinned?: boolean;
+  tags?: string[];
+  source?: string;
+  updatedAt?: string;
+}
+
+/** 设置页里的模型配置（永远不含明文 key） */
+export interface SettingsView {
+  llm: {
+    provider: "auto" | "openai-compat" | "mock";
+    baseUrl: string;
+    model: string;
+    timeoutMs: number;
+    hasKey: boolean;
+    keyMasked: string;
+  };
+  active: { provider: string; model: string };
+}
+
+/** RAG 命中：只在检索到够格的片段时才出现 */
+export interface RagView {
+  doc: string;
+  heading: string;
+  score: number;
+  injected: number;
 }
 
 /** 任务状态：结构化的一层，和摘要分开展示 */
@@ -70,11 +94,18 @@ export const state = reactive({
   taskState: null as TaskStateView | null,
   decisions: [] as DecisionView[],
   memory: null as MemoryStatView | null,
+  rag: null as RagView | null,
   usage: null as null | { level: string; ratio: number; total: number; budget: number; steps: string[] },
   connected: false,
   sending: false,
   lastError: "",
   provider: "unknown",
+
+  // 设置页：模型配置 + 全量长期记忆
+  settingsOpen: false,
+  settings: null as SettingsView | null,
+  allFacts: [] as FactView[],
+  settingsNotice: "",
 });
 
 let seqInRun = 0;
@@ -155,6 +186,15 @@ register("memory", (data) => {
 });
 
 /* v1.3：任务状态与决策层各走各的事件，面板分层渲染 */
+register("rag", (data) => {
+  state.rag = {
+    doc: String(data.doc ?? ""),
+    heading: String(data.heading ?? ""),
+    score: Number(data.score ?? 0),
+    injected: Number(data.injected ?? 0),
+  };
+});
+
 register("task-state", (data) => {
   state.taskState = {
     phase: String(data.phase ?? "idle"),
@@ -183,6 +223,19 @@ register("decision", (data) => {
 register("done", (data) => {
   state.sending = false;
   state.connected = false;
+
+  // 检索信息：本次真的注入了，done 里也补一份（rag 事件可能因为断流丢了）
+  const rag = data.rag as { injected?: number; top?: { doc?: string; heading?: string; score?: number } | null } | undefined;
+  if (rag && typeof rag.injected === "number") {
+    state.rag = rag.top?.doc
+      ? {
+          doc: String(rag.top.doc),
+          heading: String(rag.top.heading ?? ""),
+          score: Number(rag.top.score ?? 0),
+          injected: rag.injected,
+        }
+      : null;
+  }
   const usage = data.usage as
     | { level?: string; ratio?: number; total?: number; budget?: number; steps?: string[] }
     | undefined;
@@ -310,10 +363,8 @@ export async function refreshMemory(): Promise<void> {
 }
 
 export async function deleteFact(key: string): Promise<void> {
-  await fetch(`/api/memory/${encodeURIComponent(state.sessionId)}/facts/${encodeURIComponent(key)}`, {
-    method: "DELETE",
-  });
   state.facts = state.facts.filter((f) => f.key !== key);
+  await removeFact(key);
 }
 
 export async function loadHealth(): Promise<void> {
@@ -324,6 +375,120 @@ export async function loadHealth(): Promise<void> {
   } catch {
     state.provider = "离线";
   }
+}
+
+/* ---------- 设置页 ---------- */
+
+export function openSettings(): void {
+  state.settingsOpen = true;
+  void loadSettings();
+  void loadAllFacts();
+}
+
+export function closeSettings(): void {
+  state.settingsOpen = false;
+  state.settingsNotice = "";
+}
+
+export async function loadSettings(): Promise<void> {
+  try {
+    const res = await fetch("/api/settings");
+    if (!res.ok) return;
+    state.settings = (await res.json()) as SettingsView;
+    state.provider = state.settings.active.provider;
+  } catch {
+    state.settingsNotice = "读取设置失败";
+  }
+}
+
+export async function saveSettings(input: {
+  provider: string;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  timeoutMs: number;
+}): Promise<void> {
+  try {
+    const res = await fetch("/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      state.settingsNotice = "保存失败";
+      return;
+    }
+    state.settings = (await res.json()) as SettingsView;
+    state.provider = state.settings.active.provider;
+    state.settingsNotice = `已保存，当前生效：${state.settings.active.provider} · ${state.settings.active.model || "默认模型"}`;
+  } catch {
+    state.settingsNotice = "保存失败（网络）";
+  }
+}
+
+export async function testLlm(): Promise<void> {
+  state.settingsNotice = "正在测试…";
+  try {
+    const res = await fetch("/api/settings/test", { method: "POST" });
+    const body = (await res.json()) as { ok?: boolean; message?: string; ms?: number; sample?: string; model?: string };
+    state.settingsNotice = body.ok
+      ? `连通正常（${body.model}，${body.ms}ms）：${body.sample ?? ""}`
+      : `未连通：${body.message ?? "未知原因"}`;
+  } catch {
+    state.settingsNotice = "测试失败（网络）";
+  }
+}
+
+export async function loadAllFacts(): Promise<void> {
+  try {
+    const res = await fetch("/api/memory/facts");
+    if (!res.ok) return;
+    const body = (await res.json()) as { facts?: FactView[] };
+    state.allFacts = body.facts ?? [];
+    state.facts = state.allFacts; // 右侧面板的条数和设置页保持同一份
+  } catch {
+    // 列表拉不到不影响聊天
+  }
+}
+
+export async function addFact(input: {
+  key: string;
+  value: string;
+  tags: string[];
+  pinned: boolean;
+}): Promise<void> {
+  const res = await fetch("/api/memory/facts", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...input, confidence: 1 }),
+  });
+  state.settingsNotice = res.ok ? "已新增一条偏好" : "新增失败";
+  await loadAllFacts();
+}
+
+export async function patchFact(
+  key: string,
+  patch: { value?: string; tags?: string[]; pinned?: boolean },
+): Promise<void> {
+  const res = await fetch(`/api/memory/facts/${encodeURIComponent(key)}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    state.settingsNotice = "修改失败";
+    return;
+  }
+  const body = (await res.json()) as { fact?: FactView };
+  const v = body.fact?.version;
+  state.settingsNotice = v && v > 1 ? `已改并生成新版本 v${v}` : "已更新";
+  await loadAllFacts();
+}
+
+export async function removeFact(key: string): Promise<void> {
+  await fetch(`/api/memory/facts/${encodeURIComponent(key)}`, { method: "DELETE" });
+  state.settingsNotice = "已删除";
+  await loadAllFacts();
 }
 
 export function resetGate(): void {

@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { state, deleteFact, refreshMemory } from "../store/session";
+import { state, refreshMemory, openSettings } from "../store/session";
 </script>
 
 <template>
   <aside class="memory">
-    <h2>记忆面板</h2>
+    <h2>运行状态</h2>
 
-    <!-- 第一层：任务状态（当前任务走到哪） -->
+    <!-- 任务状态：这是"当前任务走到哪"，跟短期上下文不是一回事 -->
     <div class="block">
       <div class="head">
         <span>任务状态</span>
@@ -26,34 +26,31 @@ import { state, deleteFact, refreshMemory } from "../store/session";
       </template>
     </div>
 
-    <!-- 第二层：会话摘要（情节记忆） -->
-    <div class="block">
-      <div class="head"><span>会话摘要</span></div>
-      <p v-if="!state.summary?.goal" class="muted">还没有摘要，聊两句就有了。</p>
-      <template v-else>
-        <p><b>目标</b>：{{ state.summary.goal }}</p>
-        <p v-if="state.summary.decisions.length"><b>已确认</b>：{{ state.summary.decisions.join("；") }}</p>
-        <p v-if="state.summary.open.length"><b>未解决</b>：{{ state.summary.open.join("；") }}</p>
-        <p v-if="state.summary.files.length"><b>涉及文件</b>：{{ state.summary.files.join("、") }}</p>
-      </template>
+    <!-- 上下文水位：短期记忆不给看内容，只给看"压没压、压到哪一级" -->
+    <div v-if="state.usage" class="block">
+      <div class="head">
+        <span>上下文水位</span>
+        <em class="tag" :class="`lv-${state.usage.level}`">{{ state.usage.level }}</em>
+      </div>
+      <p>
+        已用 {{ state.usage.total }} / {{ state.usage.budget }} tokens（{{
+          Math.round(state.usage.ratio * 100)
+        }}%）
+      </p>
+      <p v-if="state.usage.steps.length" class="muted">
+        本轮压缩：{{ state.usage.steps.join(" → ") }}
+      </p>
+      <p v-else class="muted">本轮没触发压缩。</p>
     </div>
 
-    <!-- 第三层：长期偏好（跨会话，版本化） -->
+    <!-- 检索：真查到了才出现，没查到就不要装作查到了 -->
     <div class="block">
-      <div class="head">
-        <span>长期偏好</span>
-        <span class="muted">{{ state.facts.length }} 条</span>
-      </div>
-      <p v-if="state.facts.length === 0" class="muted">说一句「记住 …」就会出现在这里。</p>
-      <ul>
-        <li v-for="f in state.facts" :key="f.key">
-          <code>{{ f.key }}</code>
-          <span>{{ f.value }}</span>
-          <em v-if="f.version && f.version > 1" class="tag">v{{ f.version }}</em>
-          <em v-if="f.pinned" class="tag pin">硬约束</em>
-          <button class="ghost" title="删除" @click="deleteFact(f.key)">×</button>
-        </li>
-      </ul>
+      <div class="head"><span>检索（RAG）</span></div>
+      <p v-if="!state.rag" class="muted">本轮没有够格的资料，凭上下文回答。</p>
+      <template v-else>
+        <p><b>{{ state.rag.doc }}</b> · {{ state.rag.heading }}</p>
+        <p class="muted">综合分 {{ state.rag.score }} · 注入 {{ state.rag.injected }} 段</p>
+      </template>
     </div>
 
     <!-- 决策层：过闸门时固化的结论 + 前提 -->
@@ -88,6 +85,18 @@ import { state, deleteFact, refreshMemory } from "../store/session";
         无关注入 {{ state.memory.wasted }} 条 · {{ Math.round(state.memory.wasteRate * 100) }}%
       </p>
       <p v-if="state.memory.tags.length" class="muted">检索维度：{{ state.memory.tags.join(" / ") }}</p>
+      <p v-if="state.provider === 'mock'" class="muted">
+        Mock 模式回答是回显，不会真的引用偏好，命中率只能当链路验证；接真模型后这个数才有意义。
+      </p>
+    </div>
+
+    <div class="block">
+      <div class="head"><span>长期记忆</span></div>
+      <p class="muted">
+        {{ state.facts.length }} 条生效偏好，已移到
+        <button class="link" @click="openSettings">设置</button>
+        里，可改内容、打硬约束、删条目。
+      </p>
     </div>
   </aside>
 </template>

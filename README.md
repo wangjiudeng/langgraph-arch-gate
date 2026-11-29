@@ -3,7 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.3.0-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
@@ -11,7 +11,8 @@
 
 完整设计说明见 [`docs/architecture.md`](docs/architecture.md)；
 v2 架构（记忆分层、路由、SSE 协议）见 [`docs/architecture-v2.md`](docs/architecture-v2.md)；
-记忆 v3 方案（三层 + 水位 + 冲突消解 + 指标）见 [`docs/memory-v3.md`](docs/memory-v3.md)。
+记忆 v3 方案（三层 + 水位 + 冲突消解 + 指标）见 [`docs/memory-v3.md`](docs/memory-v3.md)；
+RAG 与知识图谱的取舍见 [`docs/rag-and-kg.md`](docs/rag-and-kg.md)。
 
 ## 它解决什么问题
 
@@ -164,13 +165,60 @@ npm run dev:web      # 5173，/api 自动代理到 3001
 > 为什么不用向量库：静态规约写 Markdown 按路径读，比切碎片塞向量库再语义检索准；
 > 动态记忆才需要检索层。本项目把检索层做成接口 + 文件实现，换 Chroma/PG 只替换实现，不改上层。
 
+## v1.4：设置页 + 混合检索（可换模型、可改记忆、答得出 RAG）
+
+![设置：模型接入](docs/screenshots/settings-model-v1.4.png)
+
+这一版补的是「能被别人接手用」和「面试追问答得上」两块。
+
+**设置页（顶栏「设置」）**
+
+| 分页 | 做什么 |
+|---|---|
+| 模型接入 | 填 baseURL / model / apiKey / 超时，**保存即热切换**，不用重启；带「测试连接」和四个厂商预设（DeepSeek、智谱、Moonshot、OpenAI） |
+| 长期记忆 | 表格直接增删改：改内容 → 版本化 `v2` 并留旧值，勾「硬约束」→ `pinned`，删 → 物理删除 |
+
+三个约束写死在实现里：
+
+- key 只落本机 `.data/settings.json`，接口永远只回 `sk-****1234` 这种打码值；
+- 重复保存不传 key 时**不清空**原 key（避免误操作把配置抹了）；
+- 没 key 一律落回 Mock，`/api/settings/test` 会明说「当前是 Mock，没真调模型」，不假装连通。
+
+**长期记忆为什么搬进设置、短期为什么不展示**
+
+短期上下文是这一次对话的原文 + 结构化摘要，按 token 水位每轮重算，人工维护没有意义——
+所以界面上只给「水位 + 压缩步骤」这个结果（绿/黄/橙/红 + 本级压了什么），不给改内容。
+长期偏好是跨会话、稳定、需要人工纠偏的，才做成可编辑表格。这个划分本身就是对「短期 vs 长期」的回答。
+
+**混合检索（RAG）**
+
+![主面板：水位 / 检索 / 指标](docs/screenshots/panel-v1.4.png)
+
+```
+query → 精确通道（强标识符） ┐
+                            ├→ RRF 融合 → 启发式重排 → 门槛判定 → 按 token 预算注入
+query → BM25（中文 2-gram）  ┘
+```
+
+- 精确通道只认**强标识符**（含数字、连字符、长度 ≥ 6），`React` 这种常见词不算——否则「帮我写个 React 组件」会把架构文档捞出来；
+- 融合用 RRF，不对分数加权求和（BM25 分值域 0~20，余弦 0~1，直接加等于让一个通道单方面决定排序）；
+- 注入门槛 `coverage ≥ 0.28` 或强标识符命中过半，**没够格就当没查到**，不许拿"词面沾边"当依据；
+- 检索片段进 system 的【检索到的项目资料】，和工具结果共用 `tools` 配额，水位红了第一刀先砍它（`trim-rag`，最便宜）；
+- 前端只在真命中时显示「哪篇文档 · 哪一节 · 综合分 · 注入几段」，没查到就写「凭上下文回答」。
+
+实测：4 篇文档 46 块，`MemorySaver 跨进程` 命中《architecture.md · 七、已知边界》0.99 分；
+`今天天气不错` 空召回；`记忆的 token 水位怎么触发压缩` 命中 6.3 节。
+
+**没做的（面试照实说）**：没有向量通道（没 key 就没 embedding，假向量是自欺，接口留了 `VectorChannel` 位）、
+没有 cross-encoder 真重排（现在是覆盖率 + 标题 + 强标识符的启发式打分）、没有增量重建。
+
 ## 快速开始
 
 ```bash
 npm ci
 npm run demo      # 两个场景：评审通过 / 驳回后重写再通过
 npm run verify    # 7 条断言验收
-npm test          # 26 个单元测试
+npm test          # 38 个单元测试
 npm run typecheck # strict 类型检查
 ```
 
@@ -199,15 +247,17 @@ src/
 ├── domain/    # types.ts / state.ts
 ├── infra/     # repo-scanner.ts / plan-writer.ts / checkpointer.ts
 ├── graph/     # nodes/*.ts, edges.ts, builder.ts
-├── llm/       # Mock / OpenAI 兼容双 Provider
+├── llm/       # Mock / OpenAI 兼容双 Provider（运行期可从设置页热切换）
+├── config/    # settings.ts：模型配置落 .data/settings.json，接口只回打码值
+├── rag/       # chunk（按标题切块）/ bm25 / index（精确+BM25→RRF→重排→门槛）
 ├── routing/   # 三层路由：规则短路 → 小模型分类 → 阈值兜底
 ├── memory/    # types / store / assemble / extract / decision / score / tokens
 └── cli/       # demo.ts / verify.ts / eval-router.ts
 server/        # Fastify + SSE 端点
 web/           # Vite + Vue3 前端
 eval/          # 路由评估集（20 条）
-tests/         # 五组测试：graph / routing / memory / memory-v3 / server（26 条）
-docs/          # architecture.md / architecture-v2.md / memory-v3.md
+tests/         # 七组测试：graph / routing / memory / memory-v3 / server / rag / settings（38 条）
+docs/          # architecture.md / architecture-v2.md / memory-v3.md / rag-and-kg.md
 ```
 
 ## 设计边界（已知，不藏）
@@ -218,11 +268,15 @@ docs/          # architecture.md / architecture-v2.md / memory-v3.md
 - 不引向量库 / Redis / 外部 embedding：检索走 tags 硬过滤 + 打分，接口留好，换实现不改上层
 - 记忆命中率是「英文/数字标识匹配」的粗口径，纯中文偏好暂不自动判定（不虚报命中）
 - SSE 断线只有心跳保活 + 手动重发，**事件级回放（`Last-Event-ID`）与快照接口未实现**
+- RAG 只有 BM25 + 精确通道，**没有向量通道**；重排是启发式打分，不是 cross-encoder
+- `architect` 节点仍用规则模板，设置页里的真模型目前只作用于「路由分类」和「chat 回答」两条路径
 
 ## Roadmap
 
 - [ ] 接入 `SqliteSaver`，提供跨进程续跑示例
 - [ ] `architect` 接真模型 + 仓库上下文检索（有 Key 即可，代码已就绪）
+- [ ] 向量通道 `VectorChannel`：接一个 OpenAI 兼容 embedding 端点，RRF 融合逻辑已留位
+- [ ] RAG 评估集：20~50 条「问题 → 应命中片段」，先量命中率再加组件
 - [ ] 事件级断线续传：`GET /api/runs/:runId` 快照 + `GET /api/runs/:runId/events?after=seq` 回放
 - [ ] 记忆命中率升级为 LLM 打标（覆盖纯中文偏好）
 - [ ] 增加 eval 节点：评审结论 vs 最终 diff，量化返工率

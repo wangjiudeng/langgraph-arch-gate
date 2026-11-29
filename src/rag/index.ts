@@ -1,0 +1,192 @@
+/**
+ * 混合检索：精确通道（标识符命中）+ 稀疏通道（BM25）→ RRF 融合 → 启发式重排。
+ *
+ * 为什么不做纯向量：没有 key 就没有 embedding，编一个假向量等于自欺；
+ * 这里把向量留成 adapter 位（VectorChannel），实现了再插进来，融合逻辑不用改。
+ *
+ * 融合用 RRF 而不是分数加权：BM25 分和余弦分不在一个量纲上，
+ * 直接加会被尺度大的通道带偏，RRF 只看排名，最省心。
+ */
+import { readdir, readFile } from "node:fs/promises";
+import { extname, join } from "node:path";
+import { Bm25Index, tokenize } from "./bm25";
+import { chunkMarkdown, type Chunk } from "./chunk";
+
+export interface RagHit {
+  id: string;
+  doc: string;
+  heading: string;
+  text: string;
+  /** 0~1 的可解释综合分：覆盖率为主，精确标识符和 BM25 排名为辅 */
+  score: number;
+  /** 是否够格当依据注入：coverage 过线，或强标识符命中一半以上 */
+  relevant: boolean;
+  signals: {
+    bm25Rank: number | null;
+    bm25Raw: number;
+    exact: number;
+    strongRate: number;
+    coverage: number;
+    headingCoverage: number;
+  };
+}
+
+export interface SearchOptions {
+  topK?: number;
+  /** 进融合的候选数，默认 topK*3，给重排留余量 */
+  candidateK?: number;
+}
+
+/** 覆盖率门槛：query 里至少三成词真的出现在这块里，才算"在讲这件事" */
+export const RELEVANT_COVERAGE = 0.28;
+
+/** 从 query 里摘出"必须原样出现"的标识符：英文词、数字、带引号的短语 */
+export function exactTerms(query: string): string[] {
+  const terms: string[] = [];
+  const quoted = /["「"]([^"」"]{2,})["」"]/g;
+  let m: RegExpExecArray | null;
+  while ((m = quoted.exec(query)) !== null) terms.push(m[1]!);
+
+  const latin = /[A-Za-z][A-Za-z0-9._-]{2,}|\d{2,}/g;
+  while ((m = latin.exec(query)) !== null) terms.push(m[0]);
+  return [...new Set(terms.map((t) => t.trim()).filter(Boolean))];
+}
+
+/**
+ * "强标识符"：类名、配置项、错误码、型号这类高区分度词。
+ * React 这种常见技术词不算 —— 否则"帮我写个 React 组件"会把架构文档捞出来。
+ */
+export function isStrongTerm(term: string): boolean {
+  return /\d/.test(term) || /[-_.]/.test(term) || term.length >= 6;
+}
+
+export class RagIndex {
+  private chunks: Chunk[] = [];
+  private byId = new Map<string, Chunk>();
+  private bm25 = new Bm25Index();
+  private loadedDocs = 0;
+
+  get size(): number {
+    return this.chunks.length;
+  }
+
+  get docs(): number {
+    return this.loadedDocs;
+  }
+
+  async loadDir(dir: string): Promise<void> {
+    const files = (await readdir(dir)).filter((f) => extname(f) === ".md").sort();
+    const chunks: Chunk[] = [];
+    for (const f of files) {
+      const raw = await readFile(join(dir, f), "utf8");
+      if (raw.trim().length < 40) continue;
+      chunks.push(...chunkMarkdown(f, raw));
+    }
+    this.setChunks(chunks, files.length);
+  }
+
+  /** 测试用：直接喂文本，不走磁盘 */
+  loadTexts(texts: Array<{ doc: string; raw: string }>): void {
+    const chunks = texts.flatMap((t) => chunkMarkdown(t.doc, t.raw));
+    this.setChunks(chunks, texts.length);
+  }
+
+  private setChunks(chunks: Chunk[], docs: number): void {
+    this.chunks = chunks;
+    this.byId = new Map(chunks.map((c) => [c.id, c]));
+    this.bm25.build(chunks.map((c) => ({ id: c.id, text: `${c.heading}\n${c.text}` })));
+    this.loadedDocs = docs;
+  }
+
+  search(query: string, opts: SearchOptions = {}): RagHit[] {
+    const q = query.trim();
+    if (!q || this.chunks.length === 0) return [];
+
+    const topK = Math.min(Math.max(opts.topK ?? 3, 1), 10);
+    const candidateK = Math.min(Math.max(opts.candidateK ?? topK * 3, topK), this.chunks.length);
+
+    // 通道一：精确命中（标识符、引号短语）—— 订单号、类名这类，向量永远查不准
+    const terms = exactTerms(q);
+    const strongTerms = terms.filter(isStrongTerm);
+    const exactHits: Array<{ id: string; n: number; strong: number }> = [];
+    if (terms.length > 0) {
+      for (const c of this.chunks) {
+        const hay = `${c.heading}\n${c.text}`.toLowerCase();
+        const matched = terms.filter((t) => hay.includes(t.toLowerCase()));
+        if (matched.length > 0) {
+          exactHits.push({
+            id: c.id,
+            n: matched.length,
+            strong: strongTerms.filter((t) => hay.includes(t.toLowerCase())).length,
+          });
+        }
+      }
+    }
+    const exactRanked = exactHits.sort((a, b) => b.n - a.n).slice(0, candidateK);
+
+    // 通道二：BM25
+    const bmHits = this.bm25.search(q, candidateK);
+
+    // 融合：RRF 只看排名（BM25 分和余弦分不同量纲，直接加会被尺度大的带偏）
+    const RRF_K = 10;
+    const fused = new Map<string, number>();
+    const add = (id: string, rank: number): void => {
+      fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + rank));
+    };
+    exactRanked.forEach((h, i) => add(h.id, i + 1));
+    bmHits.forEach((h, i) => add(h.id, i + 1));
+
+    const qTokens = new Set(tokenize(q));
+    const bmRankById = new Map(bmHits.map((h, i) => [h.id, i + 1]));
+    const bmRawById = new Map(bmHits.map((h) => [h.id, h.score]));
+    const exactById = new Map(exactRanked.map((h) => [h.id, h]));
+
+    const candidates: RagHit[] = [...fused.entries()].map(([id, rrf]) => {
+      const c = this.byId.get(id)!;
+      const docTokens = tokenize(`${c.heading}\n${c.text}`);
+      const covered = new Set<string>();
+      for (const t of docTokens) if (qTokens.has(t)) covered.add(t);
+      const coverage = qTokens.size > 0 ? covered.size / qTokens.size : 0;
+
+      // 标题命中单独算：标题是这一节的"主题句"，比正文里顺带提一句更有指向性
+      const headTokens = new Set(tokenize(c.heading));
+      let headHit = 0;
+      for (const t of qTokens) if (headTokens.has(t)) headHit += 1;
+      const headingCoverage = qTokens.size > 0 ? headHit / qTokens.size : 0;
+
+      const e = exactById.get(id);
+      const strongRate = strongTerms.length > 0 && e ? e.strong / strongTerms.length : 0;
+      const bmRaw = bmRawById.get(id) ?? 0;
+      const bmNorm = bmRaw / (bmRaw + 2);
+      const rrfNorm = Math.min(1, rrf / 0.16);
+
+      // 可解释加权：覆盖率是主信号（"在讲这件事"），强标识符和 BM25 排名做加成
+      const score = Number(
+        (coverage * 0.5 +
+          headingCoverage * 0.2 +
+          strongRate * 0.2 +
+          rrfNorm * 0.05 +
+          bmNorm * 0.05).toFixed(4),
+      );
+
+      return {
+        id,
+        doc: c.doc,
+        heading: c.heading,
+        text: c.text,
+        score,
+        relevant: coverage >= RELEVANT_COVERAGE || strongRate >= 0.5,
+        signals: {
+          bm25Rank: bmRankById.get(id) ?? null,
+          bm25Raw: Number(bmRaw.toFixed(3)),
+          exact: e ? e.n : 0,
+          strongRate: Number(strongRate.toFixed(2)),
+          coverage: Number(coverage.toFixed(2)),
+          headingCoverage: Number(headingCoverage.toFixed(2)),
+        },
+      };
+    });
+
+    return candidates.sort((a, b) => b.score - a.score).slice(0, topK);
+  }
+}

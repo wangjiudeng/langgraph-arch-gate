@@ -1,21 +1,27 @@
 /**
  * 后端入口：只做协议转换与编排，业务在 core。
- * 端点：/api/chat、/api/gate/:threadId、/api/memory/:sessionId、/api/health
+ * 端点：/api/chat、/api/gate/:threadId、/api/memory/*、/api/settings、/api/rag/*
  *
  * v1.3：记忆按三层取用——检索走 retrieveFacts（硬过滤 + top_k），
  * 闸门结论落决策层，成功才进知识层；done 事件带记忆命中率指标。
+ *
+ * v1.4：新增设置页（模型配置热切换 + 长期记忆人工编辑）；
+ * 新增混合检索（精确命中 + BM25 → RRF → 启发式重排），检索到材料才注入。
  */
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
+import { join } from "node:path";
 import { buildGraph, Command } from "../src/index";
-import { createProvider, MockProvider, type LlmProvider } from "../src/llm/index";
+import { MockProvider, resolveProvider, type LlmProvider } from "../src/llm/index";
 import { routeMessage, type RouteDecision } from "../src/routing/router";
-import { FileMemoryStore, type MemoryStore } from "../src/memory/store";
+import { FileMemoryStore, type MemoryStore, type FactPatch } from "../src/memory/store";
 import { assembleMemory } from "../src/memory/assemble";
 import { extractFacts, inferTags, toTaskState, updateSummary } from "../src/memory/extract";
 import { estimateTokens } from "../src/memory/tokens";
 import { scoreMemoryUsage } from "../src/memory/score";
 import { buildDecision, qualifiesAsKnowledge } from "../src/memory/decision";
 import { isFactActive, newTurn, type MemorySnapshot } from "../src/memory/types";
+import { SettingsStore, toPublic } from "../src/config/settings";
+import { RagIndex, RELEVANT_COVERAGE } from "../src/rag/index";
 import { startSse } from "./sse";
 
 const SYSTEM_PROMPT = [
@@ -28,6 +34,10 @@ export interface ServerDeps {
   provider?: LlmProvider;
   store?: MemoryStore;
   memoryRoot?: string;
+  settingsStore?: SettingsStore;
+  settingsPath?: string;
+  rag?: RagIndex;
+  ragDir?: string;
 }
 
 interface ChatBody {
@@ -56,24 +66,45 @@ interface FactParams {
 
 export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   const app = Fastify({ logger: false });
-  const provider = deps.provider ?? createProvider();
   const store = deps.store ?? new FileMemoryStore(deps.memoryRoot);
+  const settingsStore = deps.settingsStore ?? new SettingsStore(deps.settingsPath);
   const graph = buildGraph();
+  const rag = deps.rag ?? new RagIndex();
+  const ragDir = deps.ragDir ?? join(process.cwd(), "docs");
+
+  // 测试注入了 provider 就锁定它；否则每次配置变更后重建
+  let provider: LlmProvider = deps.provider ?? new MockProvider({ chunkDelayMs: 0 });
+  let providerReady = Boolean(deps.provider);
+
+  async function getProvider(): Promise<LlmProvider> {
+    if (providerReady) return provider;
+    const settings = await settingsStore.read();
+    provider = resolveProvider(settings.llm);
+    providerReady = true;
+    return provider;
+  }
+
+  // 注入的索引已经预加载过就不再扫盘，避免把测试语料覆盖掉
+  let ragReady: Promise<void> | null = deps.rag && deps.rag.size > 0 ? Promise.resolve() : null;
+  function ensureRag(): Promise<void> {
+    if (!ragReady) {
+      ragReady = rag.loadDir(ragDir).catch(() => undefined);
+    }
+    return ragReady;
+  }
 
   app.addHook("onSend", async (_req, reply) => {
     reply.header("access-control-allow-origin", "*");
     reply.header("access-control-allow-headers", "content-type");
-    reply.header("access-control-allow-methods", "GET,POST,DELETE,OPTIONS");
+    reply.header("access-control-allow-methods", "GET,POST,PUT,DELETE,OPTIONS");
   });
 
   app.options("/*", async (_req, reply) => reply.code(204).send());
 
-  app.get("/api/health", async () => ({
-    ok: true,
-    provider: provider.name,
-    model: provider.model,
-    version: "1.3.0",
-  }));
+  app.get("/api/health", async () => {
+    const p = await getProvider();
+    return { ok: true, provider: p.name, model: p.model, version: "1.4.0" };
+  });
 
   app.post("/api/chat", async (req: FastifyRequest, reply: FastifyReply) => {
     const body = (req.body ?? {}) as ChatBody;
@@ -91,8 +122,9 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
     sink.send("session", { sessionId, userId, threadId: sessionId, traceId });
 
     try {
+      const p = await getProvider();
       const snapshot = await store.read(userId, sessionId);
-      const decision = await routeMessage(message, provider);
+      const decision = await routeMessage(message, p);
 
       await handleRoute({
         decision,
@@ -100,8 +132,10 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
         snapshot,
         sink,
         store,
-        provider,
+        provider: p,
         graph,
+        rag,
+        ensureRag,
         startedAt,
       });
     } catch (err) {
@@ -221,6 +255,138 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
     },
   );
 
+  /* ---------- v1.4 设置页：模型配置热切换 ---------- */
+
+  app.get("/api/settings", async () => {
+    const settings = await settingsStore.read();
+    const p = await getProvider();
+    return { ...toPublic(settings), active: { provider: p.name, model: p.model } };
+  });
+
+  app.put("/api/settings", async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = {};
+    if (typeof body.provider === "string") patch.provider = body.provider;
+    if (typeof body.baseUrl === "string") patch.baseUrl = body.baseUrl;
+    if (typeof body.model === "string") patch.model = body.model;
+    if (typeof body.apiKey === "string") patch.apiKey = body.apiKey;
+    if (typeof body.timeoutMs === "number") patch.timeoutMs = body.timeoutMs;
+    if (body.clearKey === true) patch.clearKey = true;
+
+    const next = await settingsStore.patch(patch);
+    // 改了配置立刻生效：没有测试注入的 provider 时重建
+    if (!deps.provider) {
+      provider = resolveProvider(next.llm);
+      providerReady = true;
+    }
+    return reply.send({ ...toPublic(next), active: { provider: provider.name, model: provider.model } });
+  });
+
+  app.post("/api/settings/test", async (_req: FastifyRequest, reply: FastifyReply) => {
+    const p = await getProvider();
+    if (p.name === "mock") {
+      return reply.send({
+        ok: false,
+        provider: p.name,
+        message: "当前是 Mock 模式，没有真实 key —— 填好地址和 key 再测。",
+      });
+    }
+    const startedAt = Date.now();
+    try {
+      const res = await p.chat([{ role: "user", content: "只回复两个字：连通" }], { maxTokens: 32 });
+      return reply.send({
+        ok: true,
+        provider: p.name,
+        model: p.model,
+        ms: Date.now() - startedAt,
+        sample: res.text.slice(0, 60),
+      });
+    } catch (err) {
+      return reply.send({
+        ok: false,
+        provider: p.name,
+        ms: Date.now() - startedAt,
+        message: err instanceof Error ? err.message : "调用失败",
+      });
+    }
+  });
+
+  /* ---------- v1.4 设置页：长期记忆人工增删改（全量 active，不走检索打分） ---------- */
+
+  app.get("/api/memory/facts", async () => {
+    const facts = await store.listActiveFacts("local-user");
+    return { facts, count: facts.length };
+  });
+
+  app.post("/api/memory/facts", async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const key = String(body.key ?? "").trim();
+    const value = String(body.value ?? "").trim();
+    if (!key || !value) return reply.code(400).send({ error: "key 与 value 必填" });
+
+    const now = new Date().toISOString();
+    const written = await store.upsertFacts("local-user", [
+      {
+        key,
+        value,
+        confidence: typeof body.confidence === "number" ? body.confidence : 1,
+        source: "explicit",
+        updatedAt: now,
+        hitCount: 0,
+        pinned: body.pinned === true,
+        tags: Array.isArray(body.tags) ? (body.tags as string[]) : inferTags(value),
+      },
+    ]);
+    return reply.send({ written: written[0] ?? null });
+  });
+
+  app.put("/api/memory/facts/:key", async (req: FastifyRequest, reply: FastifyReply) => {
+    const { key } = req.params as FactParams;
+    const body = (req.body ?? {}) as FactPatch;
+    const patch: FactPatch = {};
+    if (typeof body.value === "string") patch.value = body.value;
+    if (typeof body.confidence === "number") patch.confidence = body.confidence;
+    if (typeof body.pinned === "boolean") patch.pinned = body.pinned;
+    if (Array.isArray(body.tags)) patch.tags = body.tags;
+    if (typeof body.ttlDays === "number") patch.ttlDays = body.ttlDays;
+
+    const updated = await store.patchFact("local-user", decodeURIComponent(key), patch);
+    if (!updated) return reply.code(404).send({ error: "没有这条记忆" });
+    return reply.send({ fact: updated });
+  });
+
+  app.delete("/api/memory/facts/:key", async (req: FastifyRequest, reply: FastifyReply) => {
+    const { key } = req.params as FactParams;
+    const ok = await store.deleteFact("local-user", decodeURIComponent(key));
+    return reply.code(ok ? 200 : 404).send({ deleted: ok, key });
+  });
+
+  /* ---------- v1.4 RAG：混合检索（精确 + BM25 → RRF → 启发式重排） ---------- */
+
+  app.get("/api/rag/stats", async () => {
+    await ensureRag();
+    return { docs: rag.docs, chunks: rag.size, dir: ragDir };
+  });
+
+  app.get("/api/rag/search", async (req: FastifyRequest, reply: FastifyReply) => {
+    const { q = "", topK = "3" } = req.query as { q?: string; topK?: string };
+    if (!q.trim()) return reply.code(400).send({ error: "q 必填" });
+    await ensureRag();
+    const hits = rag.search(q, { topK: Number(topK) || 3 });
+    return reply.send({
+      q,
+      count: hits.length,
+      hits: hits.map((h) => ({
+        id: h.id,
+        doc: h.doc,
+        heading: h.heading,
+        text: h.text.slice(0, 240),
+        score: h.score,
+        signals: h.signals,
+      })),
+    });
+  });
+
   return app;
 }
 
@@ -232,11 +398,15 @@ interface HandleArgs {
   store: MemoryStore;
   provider: LlmProvider;
   graph: ReturnType<typeof buildGraph>;
+  rag: RagIndex;
+  ensureRag: () => Promise<void>;
   startedAt: number;
 }
 
+/* 检索注入门槛改在 rag 层判定：coverage >= RELEVANT_COVERAGE 或强标识符命中一半 */
+
 async function handleRoute(args: HandleArgs): Promise<void> {
-  const { decision, message, snapshot, sink, store, provider, graph, startedAt } = args;
+  const { decision, message, snapshot, sink, store, provider, graph, rag, ensureRag, startedAt } = args;
   sink.send("route", {
     label: decision.label,
     confidence: Number(decision.confidence.toFixed(2)),
@@ -276,7 +446,7 @@ async function handleRoute(args: HandleArgs): Promise<void> {
     return;
   }
 
-  await runChat({ message, snapshot, sink, store, provider, startedAt });
+  await runChat({ message, snapshot, sink, store, provider, rag, ensureRag, startedAt });
 }
 
 interface ChatArgs {
@@ -285,11 +455,13 @@ interface ChatArgs {
   sink: ReturnType<typeof startSse>;
   store: MemoryStore;
   provider: LlmProvider;
+  rag: RagIndex;
+  ensureRag: () => Promise<void>;
   startedAt: number;
 }
 
 async function runChat(args: ChatArgs): Promise<void> {
-  const { message, snapshot, sink, store, provider, startedAt } = args;
+  const { message, snapshot, sink, store, provider, rag, ensureRag, startedAt } = args;
   const userId = snapshot.userId;
   const sessionId = snapshot.sessionId;
 
@@ -298,6 +470,24 @@ async function runChat(args: ChatArgs): Promise<void> {
 
   // 检索：先按这句话推断 tags 做硬过滤，再打分取 top 3；一条 tags 都不中就不硬过滤
   const tags = inferTags(message);
+
+  // RAG：先查再说 —— 分数过线才注入，没过线当没查到（避免把"词面沾边"当依据）
+  let ragHits: Array<{ doc: string; heading: string; text: string }> = [];
+  let ragTop: { doc: string; heading: string; score: number } | null = null;
+  try {
+    await ensureRag();
+    const hits = rag.search(message, { topK: 3, candidateK: 8 });
+    if (hits[0] && hits[0].relevant) {
+      ragHits = hits
+        .filter((h) => h.relevant || h.score > 0)
+        .slice(0, 2)
+        .map((h) => ({ doc: h.doc, heading: h.heading, text: h.text }));
+      ragTop = { doc: hits[0].doc, heading: hits[0].heading, score: hits[0].score };
+    }
+  } catch {
+    // 索引没建起来不影响主流程
+  }
+
   const recalled = await store.retrieveFacts(userId, {
     tags: tags.length > 0 ? tags : undefined,
     limit: 3,
@@ -308,11 +498,21 @@ async function runChat(args: ChatArgs): Promise<void> {
     turns: [...snapshot.turns, userTurn],
     summary,
     facts: recalled,
+    ragHits,
     taskState: toTaskState(sessionId, summary, "planning"),
   });
 
   let answer = "";
   let degraded = false;
+
+  if (ragTop) {
+    sink.send("rag", {
+      doc: ragTop.doc,
+      heading: ragTop.heading,
+      score: ragTop.score,
+      injected: assembled.rag.length,
+    });
+  }
 
   try {
     for await (const delta of provider.stream(assembled.messages)) {
@@ -354,6 +554,7 @@ async function runChat(args: ChatArgs): Promise<void> {
 
   sink.send("done", {
     usage: {
+      total: assembled.usage.total,
       promptTokens: assembled.usage.total,
       budget: assembled.usage.budget,
       ratio: assembled.usage.ratio,
@@ -369,6 +570,11 @@ async function runChat(args: ChatArgs): Promise<void> {
       hitRate: stat.hitRate,
       wasteRate: stat.wasteRate,
       tags,
+    },
+    rag: {
+      injected: assembled.rag.length,
+      threshold: RELEVANT_COVERAGE,
+      top: ragTop,
     },
     degraded,
     ms: Date.now() - startedAt,

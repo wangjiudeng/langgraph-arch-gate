@@ -20,8 +20,16 @@ import {
 } from "./types";
 import { scoreFact } from "./score";
 
-export interface RetrieveOptions {
-  /** 硬过滤维度：只有 tags 有交集的记录才参与打分 */
+/** 人工编辑一条记忆时允许动的字段 */
+export interface FactPatch {
+  value?: string;
+  confidence?: number;
+  pinned?: boolean;
+  tags?: string[];
+  ttlDays?: number;
+}
+
+export interface RetrieveOptions {  /** 硬过滤维度：只有 tags 有交集的记录才参与打分 */
   tags?: string[];
   /** 返回条数，默认 3，硬上限 5（宁可少给不给错） */
   limit?: number;
@@ -38,6 +46,10 @@ export interface MemoryStore {
   retrieveFacts(userId: string, options?: RetrieveOptions): Promise<Fact[]>;
   recordFactUsage(userId: string, keys: string[]): Promise<void>;
   deleteFact(userId: string, key: string): Promise<boolean>;
+  /** 设置页里人工改一条：改 value 走版本化，只改 pinned/tags/置信度是元数据修正，原地改 */
+  patchFact(userId: string, key: string, patch: FactPatch): Promise<Fact | null>;
+  /** 所有仍然生效的偏好（设置页要全量，和聊天用的 retrieveFacts 不是一回事） */
+  listActiveFacts(userId: string): Promise<Fact[]>;
   appendDecision(userId: string, decision: DecisionRecord): Promise<void>;
   readDecisions(userId: string, limit?: number): Promise<DecisionRecord[]>;
   /** 知识层 = 决策层里 outcome=approved 的子集，派生不单存 */
@@ -211,14 +223,67 @@ export class FileMemoryStore implements MemoryStore {
     });
   }
 
-  async deleteFact(userId: string, key: string): Promise<boolean> {
-    const file = this.factsPath(userId);
+  async deleteFact(userId: string, key: string): Promise<boolean> {    const file = this.factsPath(userId);
     return this.serialize(file, async () => {
       const existing = await this.readFacts(userId);
       const rest = existing.filter((f) => f.key !== key);
       if (rest.length === existing.length) return false;
       await this.writeJson(file, rest);
       return true;
+    });
+  }
+
+  async listActiveFacts(userId: string): Promise<Fact[]> {
+    const all = await this.readFacts(userId);
+    return all.filter((f) => isFactActive(f));
+  }
+
+  async patchFact(userId: string, key: string, patch: FactPatch): Promise<Fact | null> {
+    const file = this.factsPath(userId);
+    return this.serialize(file, async () => {
+      const existing = await this.readFacts(userId);
+      const actives = existing.filter((f) => f.key === key && !f.supersededById);
+      const current = actives[actives.length - 1];
+      if (!current) return null;
+
+      const now = new Date().toISOString();
+      const nextValue = patch.value?.trim();
+
+      // 改内容 = 产生新版本，旧记录留痕；只改元数据就原地动，不制造无意义版本
+      if (nextValue && normalize(nextValue) !== normalize(current.value)) {
+        const nextVersion = (current.version ?? 1) + 1;
+        current.supersededById = `${key}@v${nextVersion}`;
+        current.updatedAt = now;
+        // 注意：不能 {...current} 复制 —— 旧记录刚被标了 supersededById，
+        // 复制过来新版本自己也会被当成历史，一改就查不到了。
+        const next: Fact = {
+          key: current.key,
+          value: nextValue,
+          confidence: patch.confidence ?? current.confidence,
+          source: current.source,
+          updatedAt: now,
+          hitCount: 0,
+          version: nextVersion,
+          previousValue: current.value,
+        };
+        if (patch.pinned !== undefined) next.pinned = patch.pinned;
+        else if (current.pinned) next.pinned = true;
+        if (patch.tags !== undefined) next.tags = patch.tags;
+        else if (current.tags) next.tags = current.tags;
+        if (patch.ttlDays !== undefined) next.ttlDays = patch.ttlDays;
+        else if (current.ttlDays !== undefined) next.ttlDays = current.ttlDays;
+        existing.push(next);
+        await this.writeJson(file, existing);
+        return next;
+      }
+
+      if (patch.confidence !== undefined) current.confidence = patch.confidence;
+      if (patch.pinned !== undefined) current.pinned = patch.pinned;
+      if (patch.tags !== undefined) current.tags = patch.tags;
+      if (patch.ttlDays !== undefined) current.ttlDays = patch.ttlDays;
+      current.updatedAt = now;
+      await this.writeJson(file, existing);
+      return current;
     });
   }
 

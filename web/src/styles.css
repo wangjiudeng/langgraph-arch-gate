@@ -427,3 +427,214 @@ button:disabled {
     max-height: 40vh;
   }
 }
+
+/* ---------- 设置抽屉（v1.4） ---------- */
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.drawer-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 40;
+}
+
+.drawer {
+  width: min(560px, 94vw);
+  height: 100%;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  padding: 14px 16px 28px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.drawer-head strong {
+  font-size: 15px;
+}
+
+.drawer-head button {
+  margin-left: auto;
+}
+
+.tabs {
+  display: flex;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+}
+
+.tabs button {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  padding: 4px 10px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.tabs button.on {
+  color: var(--text);
+  border-color: var(--line);
+  background: var(--panel-2);
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pane label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pane input,
+.pane select {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 7px 9px;
+  font-size: 12.5px;
+  font-family: inherit;
+}
+
+.tip {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--muted);
+  margin: 0;
+}
+
+.notice {
+  font-size: 12px;
+  color: var(--ok, #7bd88f);
+  margin: 0;
+  word-break: break-all;
+}
+
+.presets {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+}
+
+.facts {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.facts th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+  border-bottom: 1px solid var(--line);
+  padding: 4px 5px;
+}
+
+.facts td {
+  padding: 4px 5px;
+  border-bottom: 1px dashed var(--line);
+  vertical-align: top;
+}
+
+.facts td input {
+  width: 100%;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text);
+  padding: 4px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.facts td input:hover,
+.facts td input:focus {
+  border-color: var(--line);
+  background: var(--panel-2);
+  outline: none;
+}
+
+.facts td.k code {
+  font-size: 11.5px;
+}
+
+.facts td.c {
+  text-align: center;
+  width: 46px;
+}
+
+.facts td.c input {
+  width: auto;
+}
+
+.addbox {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr 0.8fr;
+  gap: 6px;
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.addbox input[type="checkbox"] {
+  width: auto;
+}
+
+.addbox label.inline {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+
+.addbox button {
+  grid-column: 3;
+}
+
+.pane h4 {
+  margin: 14px 0 4px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+button.link {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0;
+  font-size: inherit;
+  text-decoration: underline;
+}
+
+.tag.lv-green { color: #7bd88f; border-color: rgba(123, 216, 143, 0.4); }
+.tag.lv-yellow { color: #e0c060; border-color: rgba(224, 192, 96, 0.4); }
+.tag.lv-orange { color: var(--warn); border-color: rgba(224, 163, 60, 0.4); }
+.tag.lv-red { color: #ff8f8f; border-color: rgba(255, 143, 143, 0.4); }
