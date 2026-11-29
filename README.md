@@ -251,7 +251,7 @@ docs/index.md（目录页，不参与打分）
 npm ci
 npm run demo      # 两个场景：评审通过 / 驳回后重写再通过
 npm run verify    # 7 条断言验收
-npm test          # 38 个单元测试
+npm test          # 40 个单元测试
 npm run typecheck # strict 类型检查
 ```
 
@@ -282,15 +282,15 @@ src/
 ├── graph/     # nodes/*.ts, edges.ts, builder.ts
 ├── llm/       # Mock / OpenAI 兼容双 Provider（运行期可从设置页热切换）
 ├── config/    # settings.ts：模型配置落 .data/settings.json，接口只回打码值
-├── rag/       # chunk（按标题切块）/ bm25 / index（精确+BM25→RRF→重排→门槛）
+├── rag/       # chunk（按标题切块）/ bm25 / index（精确+BM25→RRF→页面聚合→跨页取节）
 ├── routing/   # 三层路由：规则短路 → 小模型分类 → 阈值兜底
 ├── memory/    # types / store / assemble / extract / decision / score / tokens
 └── cli/       # demo.ts / verify.ts / eval-router.ts
 server/        # Fastify + SSE 端点
 web/           # Vite + Vue3 前端
 eval/          # 路由评估集（20 条）
-tests/         # 七组测试：graph / routing / memory / memory-v3 / server / rag / settings（38 条）
-docs/          # architecture.md / architecture-v2.md / memory-v3.md / rag-and-kg.md
+tests/         # 七组测试：graph / routing / memory / memory-v3 / server / rag / settings（40 条）
+docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2.md / memory-v3.md / rag-and-kg.md
 ```
 
 ## 设计边界（已知，不藏）
