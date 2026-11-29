@@ -11,20 +11,40 @@ import { applyNode } from "./nodes/apply";
 import { reviseNode } from "./nodes/revise";
 import { routeAfterGate } from "./edges";
 import { createCheckpointer, type CheckpointerKind } from "../infra/checkpointer";
+import { buildInvestigate } from "./react/subgraph";
+import { RuleDecider, type Decider } from "./react/decider";
+import { createTools, type Tool, type ToolContext } from "../tools";
 
 export interface BuildOptions {
   checkpointer?: CheckpointerKind;
+  /** 只读工具集；默认给五个内置工具 */
+  tools?: Tool[];
+  /** 决策器：默认规则（零 Key 可跑），有 Key 时换成 LlmDecider */
+  decider?: Decider;
+  /** ReAct 步数上限，默认 6 */
+  maxReactSteps?: number;
+  /** 知识库检索：注入了 search_docs 才是真查（CLI/server 各自把 RagIndex 接进来） */
+  searchDocs?: ToolContext["searchDocs"];
 }
 
 export function buildGraph(options: BuildOptions = {}) {
+  // ReAct 子图：Agent 自己决定查什么，查够了才进 architect
+  const investigate = buildInvestigate({
+    tools: options.tools ?? createTools({ searchDocs: options.searchDocs }),
+    decider: options.decider ?? new RuleDecider(),
+    maxSteps: options.maxReactSteps ?? 6,
+  });
+
   const graph = new StateGraph(ArchState)
     .addNode("scan", scanNode)
+    .addNode("investigate", investigate)
     .addNode("architect", architectNode)
     .addNode("gate", gateNode)
     .addNode("apply", applyNode)
     .addNode("revise", reviseNode)
     .addEdge(START, "scan")
-    .addEdge("scan", "architect")
+    .addEdge("scan", "investigate")
+    .addEdge("investigate", "architect")
     .addEdge("architect", "gate")
     .addConditionalEdges("gate", routeAfterGate, { apply: "apply", revise: "revise" })
     .addEdge("revise", "architect")

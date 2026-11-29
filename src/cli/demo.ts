@@ -1,9 +1,20 @@
 /**
  * 演示：跑到闸门会停、停下能拿到待审方案、用同一 thread_id 恢复后继续。
  */
+import { join } from "node:path";
 import { buildGraph, Command } from "../index";
+import { RagIndex } from "../rag/index";
+import { MANIFEST_NAME, readManifest } from "../rag/wiki";
 
-const app = buildGraph();
+// 给 ReAct 段接上真知识库：Agent 才能"先查口径再写方案"
+const docsDir = join(process.cwd(), "docs");
+const rag = new RagIndex();
+await rag.loadDir(docsDir, { manifest: await readManifest(join(docsDir, MANIFEST_NAME)) });
+
+const app = buildGraph({
+  searchDocs: (q, topK) =>
+    rag.search(q, { topK }).map((h) => ({ doc: h.doc, heading: h.heading, text: h.text, score: h.score })),
+});
 
 console.log("=== 场景一：评审通过 ===\n");
 

@@ -2,6 +2,29 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
+## [1.7.0] - 2026-11-29
+
+图从纯线性升级为「固定骨架 + ReAct 子图」：调研段由 Agent 自主决定查什么。
+
+### Added
+
+- `src/graph/react/decider.ts`：`Decider` 契约 + `RuleDecider`（零 Key 确定性）+ `LlmDecider`（真模型，工具白名单校验）
+- `src/graph/react/subgraph.ts`：`decide ⇄ act` 循环子图，三条刹车（步数上限 6 / 重复动作 / 决策失败）
+- `src/tools/index.ts`：`list_files` / `read_file` / `search_code` / `search_docs` / `read_page`，路径沙箱（禁仓库外、禁 `.git`/`.data`）
+- 图：`scan → investigate → architect`；方案里写「调研 N 步」与「依据」
+- SSE `react` 事件：每步 tool/input/thought/ok + 收口理由；`done.react` 汇总
+- 前端「Agent 自查（ReAct）」面板
+- `tests/react.test.ts` 6 条：多步收敛、步数上限、重复动作、工具不存在、沙箱越界、LlmDecider 白名单
+
+### Changed
+
+- `BuildOptions` 增加 `tools` / `decider` / `maxReactSteps` / `searchDocs`；demo 与 server 给 `search_docs` 接真知识库
+- task 分支进图前先 `await ensureRag()`，否则 Agent 只能空手摸代码
+
+### Fixed
+
+- `RuleDecider` 在知识库未装配时会直接跳到 `list_files`，让调研看起来像流水线
+
 ## [1.6.0] - 2026-11-29
 
 wiki 与检索开始混用：按意图分流，页面有封存与过期标记。

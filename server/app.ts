@@ -70,7 +70,11 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   const app = Fastify({ logger: false });
   const store = deps.store ?? new FileMemoryStore(deps.memoryRoot);
   const settingsStore = deps.settingsStore ?? new SettingsStore(deps.settingsPath);
-  const graph = buildGraph();
+  // ReAct 段接上真知识库；索引还没建好时 search_docs 返回空，不阻断主流程
+  const graph = buildGraph({
+    searchDocs: (q, topK) =>
+      rag.size === 0 ? [] : rag.search(q, { topK }).map((h) => ({ doc: h.doc, heading: h.heading, text: h.text, score: h.score })),
+  });
   const rag = deps.rag ?? new RagIndex();
   const ragDir = deps.ragDir ?? join(process.cwd(), "docs");
 
@@ -108,7 +112,7 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
 
   app.get("/api/health", async () => {
     const p = await getProvider();
-    return { ok: true, provider: p.name, model: p.model, version: "1.6.0" };
+    return { ok: true, provider: p.name, model: p.model, version: "1.7.0" };
   });
 
   app.post("/api/chat", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -455,6 +459,8 @@ async function handleRoute(args: HandleArgs): Promise<void> {
   });
 
   if (decision.label === "task") {
+    // ReAct 段的 search_docs 依赖知识库索引：先把索引建好，否则 Agent 只能空手摸代码
+    await ensureRag().catch(() => undefined);
     // 任务状态：结构化地告诉前端「现在走到哪一步」，而不是塞进摘要
     sink.send("task-state", {
       phase: "gating",
@@ -467,6 +473,20 @@ async function handleRoute(args: HandleArgs): Promise<void> {
       { requirement: message },
       { configurable: { thread_id: snapshot.sessionId } },
     );
+    // Agent 自查过程：每一步用了什么工具、为什么、看到什么，都回给前端
+    if (result.investigation.length > 0) {
+      sink.send("react", {
+        steps: result.investigation.map((x) => ({
+          step: x.step,
+          tool: x.tool,
+          input: x.input.slice(0, 80),
+          thought: x.thought,
+          ok: x.ok,
+        })),
+        summary: result.reactSummary,
+      });
+    }
+
     if (result.decision === null) {
       sink.send("gate", {
         threadId: snapshot.sessionId,
@@ -480,7 +500,12 @@ async function handleRoute(args: HandleArgs): Promise<void> {
       sink.close();
       return;
     }
-    sink.send("done", { revision: result.revision, plan: result.plan, ms: Date.now() - startedAt });
+    sink.send("done", {
+      revision: result.revision,
+      plan: result.plan,
+      ms: Date.now() - startedAt,
+      react: { steps: result.investigation.length, summary: result.reactSummary },
+    });
     sink.close();
     return;
   }

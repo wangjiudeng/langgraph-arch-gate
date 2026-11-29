@@ -3,7 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.6.0-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.7.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
@@ -284,13 +284,41 @@ v1.5 把检索单元从块改成页面，但所有 query 还是走同一条路�
 **照实说**：页面是手写的，没有"从工单/日志编译成页"的编译层，所以 stale 现在只会被"人手改页没重封"触发。
 接上编译层后它才是真正保护页面过期的机制。
 
+## v1.7：ReAct 子图 —— 骨架确定，调研自主
+
+v1.6 之前整张图是线性的（scan→architect→gate），"Agent 自主判断"只体现在路由那一下。这版补上真正的循环。
+
+```
+START → scan → investigate（decide ⇄ act，≤6 步）→ architect → gate → apply / revise → END
+```
+
+- **decide**：给 decider 看「需求 + 已做步骤 + 观察」，它决定下一步调哪个工具，或收口；
+- **act**：执行只读工具，把结果写回观察，再回到 decide——**每次决策都基于上一次的观察**，不是预先排好的流水线；
+- **三条刹车**：步数上限 6、同工具同入参第二次出现即判打转、决策失败/工具不存在则收敛（不抛 500）；
+- **五个只读工具**：`list_files` / `read_file` / `search_code` / `search_docs` / `read_page`。路径沙箱只允许仓库内、且禁 `.git`/`.data`，`../` 与绝对路径直接拒；
+- **两个 decider**：`RuleDecider` 零 Key 可跑（clone 下来就能演示循环），`LlmDecider` 有 Key 时走真模型，工具名不在白名单即收敛。
+
+实测（本地无 Key，规则决策器）：
+
+```
+[react] 1. search_docs(给无人机控制台加批量航线导入) — 先看知识库有没有现成口径
+        2. read_page(rag-and-kg.md) — 知识库命中了页面，整页读比切片准
+        收口：观察够了，收口写方案
+```
+
+方案里会多出两行：`调研：Agent 自查 2 步（search_docs / read_page）` 和 `依据：检索:《rag-and-kg.md》…`——
+**能说清"这条结论是哪一步查出来的"**，这是自主循环和黑盒循环的区别。
+
+**为什么骨架不交给模型**：闸门（不可逆动作要过人）、落盘、驳回返工这三步，模型判断错一次代价就是改坏代码。
+所以分工是——不可逆处确定性，探索处自主性。
+
 ## 快速开始
 
 ```bash
 npm ci
 npm run demo      # 两个场景：评审通过 / 驳回后重写再通过
 npm run verify    # 7 条断言验收
-npm test          # 47 个单元测试
+npm test          # 53 个单元测试
 npm run typecheck # strict 类型检查
 ```
 
@@ -318,17 +346,18 @@ npm run typecheck # strict 类型检查
 src/
 ├── domain/    # types.ts / state.ts
 ├── infra/     # repo-scanner.ts / plan-writer.ts / checkpointer.ts
-├── graph/     # nodes/*.ts, edges.ts, builder.ts
+├── graph/     # nodes/*.ts, edges.ts, builder.ts；react/：ReAct 子图（decide→act 循环）
 ├── llm/       # Mock / OpenAI 兼容双 Provider（运行期可从设置页热切换）
 ├── config/    # settings.ts：模型配置落 .data/settings.json，接口只回打码值
 ├── rag/       # chunk（切块）/ bm25 / index（精确+BM25→RRF→页面聚合→跨页取节）/ route（意图分流）/ wiki（封存与 stale）
 ├── routing/   # 三层路由：规则短路 → 小模型分类 → 阈值兜底
+├── tools/     # 五个只读工具（list_files/read_file/search_code/search_docs/read_page）+ 路径沙箱
 ├── memory/    # types / store / assemble / extract / decision / score / tokens
 └── cli/       # demo.ts / verify.ts / eval-router.ts
 server/        # Fastify + SSE 端点
 web/           # Vite + Vue3 前端
 eval/          # 路由评估集（20 条）
-tests/         # 八组测试：graph / routing / memory / memory-v3 / server / rag / settings / wiki（47 条）
+tests/         # 九组测试：graph / routing / memory / memory-v3 / server / rag / settings / wiki / react（53 条）
 docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2.md / memory-v3.md / rag-and-kg.md
 ```
 
@@ -337,6 +366,7 @@ docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2
 - `MemorySaver` 仅进程内有效，进程退出即丢；跨进程需换 `SqliteSaver` / `PostgresSaver`
 - `architect` 未接 LLM，方案为规则模板（这是为了让流程可被任何人复现）
 - 知识层是手写页面 + 人工封存，没有页面编译（自动把新文档整理成一页 wiki）
+- ReAct 只做"调研"，工具全只读；没有写文件/执行命令类工具（那类动作必须走闸门）
 - 无并发控制：同一 thread 并发 resume 会互相覆盖，生产需按 thread 加锁或队列串行化
 - 不引向量库 / Redis / 外部 embedding：检索走 tags 硬过滤 + 打分，接口留好，换实现不改上层
 - 记忆命中率是「英文/数字标识匹配」的粗口径，纯中文偏好暂不自动判定（不虚报命中）

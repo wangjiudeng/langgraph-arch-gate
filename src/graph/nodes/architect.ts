@@ -19,6 +19,13 @@ export function architectNode(state: State) {
     "  3) 编码前必须通过人工确认，未通过不落代码。",
   ];
 
+  if (state.investigation.length > 0) {
+    const used = [...new Set(state.investigation.map((s) => s.tool))].join(" / ");
+    lines.push(`调研：Agent 自查 ${state.investigation.length} 步（${used}），${state.reactSummary || "按观察收口"}`);
+    const evidence = state.findings.filter((f) => /^(检索|search_docs|search_code):/.test(f)).slice(0, 2);
+    if (evidence.length > 0) lines.push(`依据：${evidence.join("；")}`);
+  }
+
   if (state.revision > 0) {
     lines.push(`修订说明：第 ${state.revision} 次修订，已吸收上一轮意见「${state.decision?.comment ?? "无"}」`);
   }

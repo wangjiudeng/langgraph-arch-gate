@@ -47,6 +47,18 @@ const modeLabel = (m: "page" | "chunk" | "both"): string =>
       <p v-else class="muted">本轮没触发压缩。</p>
     </div>
 
+    <!-- ReAct 自查：这是"Agent 自己做判断"的证据，不是流水线步骤 -->
+    <div v-if="state.react" class="block">
+      <div class="head">
+        <span>Agent 自查（ReAct）</span>
+        <span class="tag">{{ state.react.steps.length }} 步</span>
+      </div>
+      <p v-for="s in state.react.steps" :key="s.step" class="muted">
+        {{ s.step }}. <b>{{ s.tool }}</b>({{ s.input }}) — {{ s.thought }}
+      </p>
+      <p class="muted">收口：{{ state.react.summary }}</p>
+    </div>
+
     <!-- 检索：真查到了才出现，没查到就不要装作查到了 -->
     <div class="block">
       <div class="head">

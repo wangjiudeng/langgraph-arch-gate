@@ -48,6 +48,14 @@ export interface SettingsView {
 }
 
 /** RAG 命中：只在检索到够格的片段时才出现 */
+export interface ReactStepView {
+  step: number;
+  tool: string;
+  input: string;
+  thought: string;
+  ok: boolean;
+}
+
 export interface RagView {
   doc: string;
   heading: string;
@@ -99,6 +107,7 @@ export const state = reactive({
   decisions: [] as DecisionView[],
   memory: null as MemoryStatView | null,
   rag: null as RagView | null,
+  react: null as null | { steps: ReactStepView[]; summary: string },
   usage: null as null | { level: string; ratio: number; total: number; budget: number; steps: string[] },
   connected: false,
   sending: false,
@@ -190,6 +199,12 @@ register("memory", (data) => {
 });
 
 /* v1.3：任务状态与决策层各走各的事件，面板分层渲染 */
+/** ReAct 自查过程：Agent 每一步调了什么工具、为什么 */
+register("react", (data) => {
+  const steps = Array.isArray(data.steps) ? (data.steps as ReactStepView[]) : [];
+  state.react = { steps, summary: String(data.summary ?? "") };
+});
+
 register("rag", (data) => {
   state.rag = {
     doc: String(data.doc ?? ""),

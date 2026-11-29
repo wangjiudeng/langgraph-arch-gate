@@ -2,7 +2,10 @@
  * 验收脚本：把两条主链路的预期结果写成断言，跑通即通过。
  * 作用不是"看日志"，而是让"评审闸门真的拦得住"这件事可被自动验证。
  */
+import { join } from "node:path";
 import { buildGraph, Command } from "../index";
+import { RagIndex } from "../rag/index";
+import { MANIFEST_NAME, readManifest } from "../rag/wiki";
 
 let failures = 0;
 
@@ -11,7 +14,14 @@ function check(name: string, pass: boolean, detail?: string) {
   if (!pass) failures++;
 }
 
-const app = buildGraph();
+const docsDir = join(process.cwd(), "docs");
+const rag = new RagIndex();
+await rag.loadDir(docsDir, { manifest: await readManifest(join(docsDir, MANIFEST_NAME)) });
+
+const app = buildGraph({
+  searchDocs: (q, topK) =>
+    rag.search(q, { topK }).map((h) => ({ doc: h.doc, heading: h.heading, text: h.text, score: h.score })),
+});
 
 // —— 用例 1：通过路径
 const t1 = { configurable: { thread_id: "verify-001" } };
