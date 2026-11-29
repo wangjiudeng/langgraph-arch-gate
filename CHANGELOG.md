@@ -2,6 +2,29 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
+## [1.6.0] - 2026-11-29
+
+wiki 与检索开始混用：按意图分流，页面有封存与过期标记。
+
+### Added
+
+- `src/rag/route.ts`：`classifyRagMode()` 三档（page / chunk / both）+ 可解释原因；纯大写缩写不算标识符
+- `src/rag/wiki.ts`：`contentHash` / `outlineOf` / 封存清单读写；`npm run wiki:seal` 重封全部页面
+- `docs/.wiki-manifest.json`：每页 hash + sealedAt，stale 判定的唯一依据
+- `GET /api/rag/search?mode=auto|page|chunk|both`：返回 `mode` / `reason` / `pages`（整页原文、大纲、pageScore、stale）
+- `GET /api/rag/structure` 增加 `pages`（含 outline / stale / sealedAt）与 `stale` 汇总
+- 整页模式：`searchPages()` 返回页面原文（截 1400 字）+ 大纲 + 最相关一节
+- SSE `rag` 事件与 `done.rag` 增加 `mode` / `stale`
+
+### Changed
+
+- 注入的检索片段带 `kind`（整页 / 节）与过期警告；整页截断 1000 字、节截断 400 字
+- stale 页分数乘 0.9（只让位不排除）；README/docs 补「一层真值、两种粒度、一条过期线」
+
+### Fixed
+
+- 纯大写缩写被当成标识符会把「RAG 的优缺点」误分到 chunk 分支
+
 ## [1.5.0] - 2026-11-29
 
 知识层从「块 RAG」升级为「页面优先（wiki 形态）」：检索单元是页面，不是 chunk。

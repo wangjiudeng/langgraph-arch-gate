@@ -1,5 +1,9 @@
 <script setup lang="ts">
+import { modeLabel } from "../store/session";
 import { state, refreshMemory, openSettings } from "../store/session";
+
+const modeLabel = (m: "page" | "chunk" | "both"): string =>
+  m === "page" ? "整页读" : m === "chunk" ? "块检索" : "页面+块";
 </script>
 
 <template>
@@ -45,11 +49,17 @@ import { state, refreshMemory, openSettings } from "../store/session";
 
     <!-- 检索：真查到了才出现，没查到就不要装作查到了 -->
     <div class="block">
-      <div class="head"><span>检索（RAG）</span></div>
+      <div class="head">
+        <span>知识层检索</span>
+        <span v-if="state.rag?.mode" class="tag">{{ modeLabel(state.rag.mode) }}</span>
+      </div>
       <p v-if="!state.rag" class="muted">本轮没有够格的资料，凭上下文回答。</p>
       <template v-else>
         <p><b>{{ state.rag.doc }}</b> · {{ state.rag.heading }}</p>
-        <p class="muted">综合分 {{ state.rag.score }} · 注入 {{ state.rag.injected }} 段</p>
+        <p class="muted">
+          综合分 {{ state.rag.score }} · 注入 {{ state.rag.injected }} 段
+          <span v-if="state.rag.stale" class="warn">· 该页封存后被改过，可能过期</span>
+        </p>
       </template>
     </div>
 

@@ -53,6 +53,10 @@ export interface RagView {
   heading: string;
   score: number;
   injected: number;
+  /** 本轮走的分支：整页（口径类）/ 页内一节（证据类）/ 混合 */
+  mode?: "page" | "chunk" | "both";
+  /** 该页封存后被改过，可能过期 */
+  stale?: boolean;
 }
 
 /** 任务状态：结构化的一层，和摘要分开展示 */
@@ -192,6 +196,8 @@ register("rag", (data) => {
     heading: String(data.heading ?? ""),
     score: Number(data.score ?? 0),
     injected: Number(data.injected ?? 0),
+    mode: (data.mode as RagView["mode"]) ?? undefined,
+    stale: Boolean(data.stale),
   };
 });
 
@@ -225,7 +231,14 @@ register("done", (data) => {
   state.connected = false;
 
   // 检索信息：本次真的注入了，done 里也补一份（rag 事件可能因为断流丢了）
-  const rag = data.rag as { injected?: number; top?: { doc?: string; heading?: string; score?: number } | null } | undefined;
+  const rag = data.rag as
+    | {
+        injected?: number;
+        mode?: RagView["mode"];
+        stale?: boolean;
+        top?: { doc?: string; heading?: string; score?: number } | null;
+      }
+    | undefined;
   if (rag && typeof rag.injected === "number") {
     state.rag = rag.top?.doc
       ? {
@@ -233,6 +246,8 @@ register("done", (data) => {
           heading: String(rag.top.heading ?? ""),
           score: Number(rag.top.score ?? 0),
           injected: rag.injected,
+          mode: rag.mode,
+          stale: Boolean(rag.stale),
         }
       : null;
   }

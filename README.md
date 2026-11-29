@@ -3,7 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.5.0-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.6.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
@@ -245,13 +245,52 @@ docs/index.md（目录页，不参与打分）
 块 RAG 把理解推到查询时，靠相似度碰运气；页面优先是把「结构」这一层显式化，代价是入库要花人工。
 面试时这条要能说成一句：*正确性优先的知识用页面，覆盖率优先的档案用检索，多数团队最后是两者混着用*。
 
+## v1.6：wiki 与检索怎么混用（一层真值、两种粒度、一条过期线）
+
+v1.5 把检索单元从块改成页面，但所有 query 还是走同一条路。这一版补上"不同问法该走哪层"，
+以及混用最大的隐患——页面悄悄过期。
+
+**一条真值，两种粒度**
+
+`docs/*.md` 既是人读的页面，也是切块的来源，所以"页面和原文打架"这种事故从结构上就不存在。
+页面模式返回**整页原文 + 页内大纲 + 最相关一节**（截 1400 字），块模式只返回 400 字级别的证据。
+
+**意图分流（`src/rag/route.ts`，三档、可解释）**
+
+| query 特征 | 走哪 | 理由 |
+|---|---|---|
+| 数字 / 版本 / 文件名 / 报错词 / CamelCase 类名，无设计词 | `chunk` | 这些只可能在原文里 |
+| "为什么 / 怎么设计 / 口径 / 区别 / 取舍 / 边界"，无真标识符 | `page` | 问的是结论与理由，切块会切掉上下文 |
+| 两者都有 / 判断不出 | `both` | 页面给结论，块给证据 |
+
+纯大写缩写（RAG / SSE / KG）不算标识符——`RAG 的优缺点` 该读整页，不是去 grep 字符串。
+`GET /api/rag/search?mode=page|chunk|both` 可手动覆盖，方便对比同一 query 的两种结果。
+
+**过期线（`src/rag/wiki.ts`）**
+
+`docs/.wiki-manifest.json` 记每页封存 hash + 时间，`npm run wiki:seal` 重封。
+页面改过但没重封 → `stale=true`，分数 ×0.9（**只让位、不排除**，过期不等于错），
+注入文本前加「⚠该页封存后被改动，可能过期，与原文冲突时以原文为准」。
+
+实测（5 篇 64 块，47 条测试）：
+
+| query | 分流 | 结果 |
+|---|---|---|
+| `记忆为什么分三层，取舍是什么` | page | memory-v3.md 整页 9 节，pageScore 0.3252 |
+| `端口 3001 报错 ECONNREFUSED 日志在哪` | chunk | architecture-v2.md §6.1，0.2037 |
+| `MemorySaver 跨进程为什么会丢` | both | rag-and-kg.md §6 0.5346 + architecture.md 七、已知边界 0.4803 |
+| 改过 memory-v3 未重封 | page | 该页 `stale=true`，分数被乘 0.9（0.4646 vs 0.4467 的另一页，仍排第一） |
+
+**照实说**：页面是手写的，没有"从工单/日志编译成页"的编译层，所以 stale 现在只会被"人手改页没重封"触发。
+接上编译层后它才是真正保护页面过期的机制。
+
 ## 快速开始
 
 ```bash
 npm ci
 npm run demo      # 两个场景：评审通过 / 驳回后重写再通过
 npm run verify    # 7 条断言验收
-npm test          # 40 个单元测试
+npm test          # 47 个单元测试
 npm run typecheck # strict 类型检查
 ```
 
@@ -282,14 +321,14 @@ src/
 ├── graph/     # nodes/*.ts, edges.ts, builder.ts
 ├── llm/       # Mock / OpenAI 兼容双 Provider（运行期可从设置页热切换）
 ├── config/    # settings.ts：模型配置落 .data/settings.json，接口只回打码值
-├── rag/       # chunk（按标题切块）/ bm25 / index（精确+BM25→RRF→页面聚合→跨页取节）
+├── rag/       # chunk（切块）/ bm25 / index（精确+BM25→RRF→页面聚合→跨页取节）/ route（意图分流）/ wiki（封存与 stale）
 ├── routing/   # 三层路由：规则短路 → 小模型分类 → 阈值兜底
 ├── memory/    # types / store / assemble / extract / decision / score / tokens
 └── cli/       # demo.ts / verify.ts / eval-router.ts
 server/        # Fastify + SSE 端点
 web/           # Vite + Vue3 前端
 eval/          # 路由评估集（20 条）
-tests/         # 七组测试：graph / routing / memory / memory-v3 / server / rag / settings（40 条）
+tests/         # 八组测试：graph / routing / memory / memory-v3 / server / rag / settings / wiki（47 条）
 docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2.md / memory-v3.md / rag-and-kg.md
 ```
 
@@ -297,6 +336,7 @@ docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2
 
 - `MemorySaver` 仅进程内有效，进程退出即丢；跨进程需换 `SqliteSaver` / `PostgresSaver`
 - `architect` 未接 LLM，方案为规则模板（这是为了让流程可被任何人复现）
+- 知识层是手写页面 + 人工封存，没有页面编译（自动把新文档整理成一页 wiki）
 - 无并发控制：同一 thread 并发 resume 会互相覆盖，生产需按 thread 加锁或队列串行化
 - 不引向量库 / Redis / 外部 embedding：检索走 tags 硬过滤 + 打分，接口留好，换实现不改上层
 - 记忆命中率是「英文/数字标识匹配」的粗口径，纯中文偏好暂不自动判定（不虚报命中）

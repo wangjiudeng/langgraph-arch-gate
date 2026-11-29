@@ -1,0 +1,22 @@
+{
+  "architecture-v2.md": {
+    "hash": "1ed929dcef56",
+    "sealedAt": "2026-11-29T07:48:24.323Z"
+  },
+  "architecture.md": {
+    "hash": "3180483d3be6",
+    "sealedAt": "2026-11-29T07:48:24.323Z"
+  },
+  "memory-v3.md": {
+    "hash": "70dd6fa0a644",
+    "sealedAt": "2026-11-29T07:48:24.323Z"
+  },
+  "plan.md": {
+    "hash": "57ad258a121c",
+    "sealedAt": "2026-11-29T07:48:24.323Z"
+  },
+  "rag-and-kg.md": {
+    "hash": "cb5b14a5b1b6",
+    "sealedAt": "2026-11-29T07:48:24.323Z"
+  }
+}

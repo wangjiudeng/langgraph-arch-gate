@@ -22,6 +22,8 @@ import { buildDecision, qualifiesAsKnowledge } from "../src/memory/decision";
 import { isFactActive, newTurn, type MemorySnapshot } from "../src/memory/types";
 import { SettingsStore, toPublic } from "../src/config/settings";
 import { RagIndex, RELEVANT_COVERAGE } from "../src/rag/index";
+import { classifyRagMode, type RagMode } from "../src/rag/route";
+import { MANIFEST_NAME, readManifest } from "../src/rag/wiki";
 import { startSse } from "./sse";
 
 const SYSTEM_PROMPT = [
@@ -88,7 +90,10 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   let ragReady: Promise<void> | null = deps.rag && deps.rag.size > 0 ? Promise.resolve() : null;
   function ensureRag(): Promise<void> {
     if (!ragReady) {
-      ragReady = rag.loadDir(ragDir).catch(() => undefined);
+      // 页面封存清单：封过且内容变了 → 该页标 stale，检索时轻降权并提示过期
+      ragReady = readManifest(join(ragDir, MANIFEST_NAME))
+        .then((manifest) => rag.loadDir(ragDir, { manifest }))
+        .catch(() => undefined);
     }
     return ragReady;
   }
@@ -103,7 +108,7 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
 
   app.get("/api/health", async () => {
     const p = await getProvider();
-    return { ok: true, provider: p.name, model: p.model, version: "1.5.0" };
+    return { ok: true, provider: p.name, model: p.model, version: "1.6.0" };
   });
 
   app.post("/api/chat", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -367,7 +372,13 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   app.get("/api/rag/structure", async () => {
     await ensureRag();
     const st = rag.structure();
-    return { docs: st.docs, nav: st.nav.slice(0, 2000), chunks: rag.size };
+    return {
+      docs: st.docs,
+      nav: st.nav.slice(0, 2000),
+      pages: st.pages,
+      stale: st.pages.filter((p) => p.stale).map((p) => p.doc),
+      chunks: rag.size,
+    };
   });
 
   app.get("/api/rag/stats", async () => {
@@ -376,13 +387,31 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   });
 
   app.get("/api/rag/search", async (req: FastifyRequest, reply: FastifyReply) => {
-    const { q = "", topK = "3" } = req.query as { q?: string; topK?: string };
+    const { q = "", topK = "3", mode = "auto" } = req.query as {
+      q?: string;
+      topK?: string;
+      /** auto = 按意图分流；page/chunk/both = 手动指定，便于对比 */
+      mode?: string;
+    };
     if (!q.trim()) return reply.code(400).send({ error: "q 必填" });
     await ensureRag();
+    const route = classifyRagMode(q);
+    const m: RagMode = mode === "page" || mode === "chunk" || mode === "both" ? mode : route.mode;
     const hits = rag.search(q, { topK: Number(topK) || 3 });
+    const pages = m === "page" ? rag.searchPages(q, Number(topK) || 1) : [];
     return reply.send({
       q,
+      mode: m,
+      reason: route.reason,
       count: hits.length,
+      pages: pages.map((p) => ({
+        doc: p.doc,
+        pageScore: p.pageScore,
+        stale: p.stale,
+        sealedAt: p.sealedAt,
+        outline: p.outline,
+        text: p.text.slice(0, 400),
+      })),
       hits: hits.map((h) => ({
         id: h.id,
         doc: h.doc,
@@ -391,6 +420,7 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
         score: h.score,
         pageRank: h.pageRank,
         pageScore: h.pageScore,
+        stale: h.stale,
         signals: h.signals,
       })),
     });
@@ -481,17 +511,36 @@ async function runChat(args: ChatArgs): Promise<void> {
   const tags = inferTags(message);
 
   // RAG：先查再说 —— 分数过线才注入，没过线当没查到（避免把"词面沾边"当依据）
-  let ragHits: Array<{ doc: string; heading: string; text: string }> = [];
-  let ragTop: { doc: string; heading: string; score: number } | null = null;
+  // 意图分流：口径类读整页，标识符类走块，混合类两者都给
+  const ragRoute = classifyRagMode(message);
+  let ragHits: Array<{ doc: string; heading: string; text: string; stale?: boolean; kind?: "page" | "section" }> = [];
+  let ragTop: { doc: string; heading: string; score: number; mode?: RagMode; stale?: boolean } | null = null;
   try {
     await ensureRag();
-    const hits = rag.search(message, { topK: 3, candidateK: 8 });
-    if (hits[0] && hits[0].relevant) {
-      ragHits = hits
-        .filter((h) => h.relevant || h.score > 0)
-        .slice(0, 2)
-        .map((h) => ({ doc: h.doc, heading: h.heading, text: h.text }));
-      ragTop = { doc: hits[0].doc, heading: hits[0].heading, score: hits[0].score };
+    if (ragRoute.mode === "page") {
+      const pages = rag.searchPages(message, 1);
+      const page = pages[0];
+      if (page && page.section && page.section.relevant) {
+        ragHits = [
+          {
+            doc: page.doc,
+            heading: `全页 ${page.outline.length} 节：${page.outline.slice(0, 4).join(" / ")}`,
+            text: page.text,
+            stale: page.stale,
+            kind: "page",
+          },
+        ];
+        ragTop = { doc: page.doc, heading: page.outline[0] ?? "整页", score: page.pageScore, mode: "page", stale: page.stale };
+      }
+    } else {
+      const hits = rag.search(message, { topK: 3, candidateK: 8 });
+      if (hits[0] && hits[0].relevant) {
+        ragHits = hits
+          .filter((h) => h.relevant || h.score > 0)
+          .slice(0, 2)
+          .map((h) => ({ doc: h.doc, heading: h.heading, text: h.text, stale: h.stale, kind: "section" as const }));
+        ragTop = { doc: hits[0].doc, heading: hits[0].heading, score: hits[0].score, mode: ragRoute.mode, stale: hits[0].stale };
+      }
     }
   } catch {
     // 索引没建起来不影响主流程
@@ -520,6 +569,8 @@ async function runChat(args: ChatArgs): Promise<void> {
       heading: ragTop.heading,
       score: ragTop.score,
       injected: assembled.rag.length,
+      mode: ragTop.mode,
+      stale: ragTop.stale ?? false,
     });
   }
 
@@ -583,6 +634,8 @@ async function runChat(args: ChatArgs): Promise<void> {
     rag: {
       injected: assembled.rag.length,
       threshold: RELEVANT_COVERAGE,
+      mode: ragTop?.mode,
+      stale: ragTop?.stale ?? false,
       top: ragTop,
     },
     degraded,

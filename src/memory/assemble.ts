@@ -39,6 +39,10 @@ export interface RagSnippet {
   doc: string;
   heading: string;
   text: string;
+  /** wiki 页在封存后被改过：用可以，但要提示可能过期 */
+  stale?: boolean;
+  /** 这一条是整页读（口径类）还是页内一节（证据类） */
+  kind?: "page" | "section";
 }
 
 export interface AssembleInput {
@@ -142,9 +146,12 @@ function composeSystem(
 ): string {
   const parts = [base.trim()];
   if (ragHits.length > 0) {
-    const blocks = ragHits.map(
-      (h) => `- 《${h.doc}》${h.heading}：${h.text.replace(/\s+/g, " ").slice(0, 400)}`,
-    );
+    const blocks = ragHits.map((h) => {
+      const tag = h.kind === "page" ? "整页" : "节";
+      const warn = h.stale ? " ⚠该页封存后被改动，可能过期，与原文冲突时以原文为准" : "";
+      const body = h.text.replace(/\s+/g, " ").slice(0, h.kind === "page" ? 1000 : 400);
+      return `- 《${h.doc}》${h.heading}［${tag}］${warn}：${body}`;
+    });
     parts.push(`【检索到的项目资料（引用要标出处，别凭记忆编）】\n${blocks.join("\n")}`);
   }
   if (facts.length > 0) {

@@ -11,6 +11,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { Bm25Index, tokenize } from "./bm25";
 import { chunkMarkdown, type Chunk } from "./chunk";
+import { contentHash, outlineOf, type WikiManifest } from "./wiki";
 
 export interface RagHit {
   id: string;
@@ -24,6 +25,8 @@ export interface RagHit {
   /** 所属页面（wiki 的检索单元）在本次查询里的排名与分数 */
   pageRank: number;
   pageScore: number;
+  /** 该页在封存之后被改过：证据可用，但要提示"可能过期，以原文为准" */
+  stale: boolean;
   signals: {
     bm25Rank: number | null;
     bm25Raw: number;
@@ -32,6 +35,30 @@ export interface RagHit {
     coverage: number;
     headingCoverage: number;
   };
+}
+
+/** 一页 wiki 的元信息：封存 hash、是否过期、页内小节 */
+export interface PageInfo {
+  doc: string;
+  hash: string;
+  /** 该页自上次封存后内容变了 */
+  stale: boolean;
+  /** 最近一次人工确认（封存）的时间；没封过则为 null */
+  sealedAt: string | null;
+  outline: string[];
+}
+
+/** 整页读的结果：页面优先模式的返回形态 */
+export interface PageHit extends PageInfo {
+  pageScore: number;
+  /** 页内最相关的一节（给"只读页但要定位"的场合） */
+  section: RagHit | null;
+  text: string;
+}
+
+export interface LoadOptions {
+  /** 页面封存清单（见 wiki.ts）：用来判定 stale */
+  manifest?: WikiManifest;
 }
 
 export interface SearchOptions {
@@ -70,6 +97,8 @@ export class RagIndex {
   private loadedDocs = 0;
   /** 导航页（index.md）：只当"结构先行"的路由入口，不参与检索打分 */
   private navText = "";
+  private pages = new Map<string, PageInfo>();
+  private rawByDoc = new Map<string, string>();
 
   get size(): number {
     return this.chunks.length;
@@ -80,31 +109,57 @@ export class RagIndex {
   }
 
   /** 结构先行：先拿目录，再读页——直接对整库提问更贵也更糊 */
-  structure(): { docs: string[]; nav: string } {
+  structure(): { docs: string[]; nav: string; pages: PageInfo[] } {
     const docs = [...new Set(this.chunks.map((c) => c.doc))];
-    return { docs, nav: this.navText };
+    return { docs, nav: this.navText, pages: [...this.pages.values()] };
   }
 
-  async loadDir(dir: string): Promise<void> {
+  /** 页面封存信息：stale 的页要重编，structure 接口和前端都读这个 */
+  pageList(): PageInfo[] {
+    return [...this.pages.values()];
+  }
+
+  async loadDir(dir: string, opts: LoadOptions = {}): Promise<void> {
     const files = (await readdir(dir)).filter((f) => extname(f) === ".md").sort();
-    const chunks: Chunk[] = [];
+    const pages: Array<{ doc: string; raw: string }> = [];
     for (const f of files) {
       const raw = await readFile(join(dir, f), "utf8");
       if (raw.trim().length < 40) continue;
-      if (f === "index.md") this.navText = raw;
-      else chunks.push(...chunkMarkdown(f, raw));
+      pages.push({ doc: f, raw });
     }
-    this.setChunks(chunks, files.length);
+    this.applyPages(pages, files.length, opts);
   }
 
   /** 测试用：直接喂文本，不走磁盘 */
-  loadTexts(texts: Array<{ doc: string; raw: string }>): void {
+  loadTexts(texts: Array<{ doc: string; raw: string }>, opts: LoadOptions = {}): void {
+    this.applyPages(texts, texts.length, opts);
+  }
+
+  private applyPages(pages: Array<{ doc: string; raw: string }>, docs: number, opts: LoadOptions): void {
     const chunks: Chunk[] = [];
-    for (const t of texts) {
-      if (t.doc === "index.md") this.navText = t.raw;
-      else chunks.push(...chunkMarkdown(t.doc, t.raw));
+    this.pages = new Map();
+    this.rawByDoc = new Map();
+    this.navText = "";
+    for (const p of pages) {
+      if (p.doc === "index.md") {
+        this.navText = p.raw;
+        continue;
+      }
+      chunks.push(...chunkMarkdown(p.doc, p.raw));
+      this.rawByDoc.set(p.doc, p.raw);
+      const hash = contentHash(p.raw);
+      const seal = opts.manifest?.[p.doc];
+      this.pages.set(p.doc, {
+        doc: p.doc,
+        hash,
+        // 没封过 → 不算过期（clone 下来默认全 fresh）；封过且 hash 变了 → 过期
+        stale: seal ? seal.hash !== hash : false,
+        sealedAt: seal?.sealedAt ?? null,
+        outline: outlineOf(p.raw),
+      });
     }
-    this.setChunks(chunks, texts.length);
+    this.setChunks(chunks, docs);
+    this.loadedDocs = this.pages.size;
   }
 
   private setChunks(chunks: Chunk[], docs: number): void {
@@ -178,13 +233,10 @@ export class RagIndex {
       const rrfNorm = Math.min(1, rrf / 0.16);
 
       // 可解释加权：覆盖率是主信号（"在讲这件事"），强标识符和 BM25 排名做加成
-      const score = Number(
-        (coverage * 0.5 +
-          headingCoverage * 0.2 +
-          strongRate * 0.2 +
-          rrfNorm * 0.05 +
-          bmNorm * 0.05).toFixed(4),
-      );
+      const raw = coverage * 0.5 + headingCoverage * 0.2 + strongRate * 0.2 + rrfNorm * 0.05 + bmNorm * 0.05;
+      // 过期页轻降权 0.9：过期不等于错，不能直接排除；10% 只够在分数接近时让位
+      const stale = this.pages.get(c.doc)?.stale ?? false;
+      const score = Number((raw * (stale ? 0.9 : 1)).toFixed(4));
 
       return {
         id,
@@ -193,6 +245,7 @@ export class RagIndex {
         text: c.text,
         score,
         relevant: coverage >= RELEVANT_COVERAGE || strongRate >= 0.5,
+        stale,
         signals: {
           bm25Rank: bmRankById.get(id) ?? null,
           bm25Raw: Number(bmRaw.toFixed(3)),
@@ -240,5 +293,37 @@ export class RagIndex {
     const pageRank = new Map<string, number>();
     for (const doc of pageOrder) pageRank.set(doc, pageRank.size + 1);
     return picked.map((c) => ({ ...c, pageRank: pageRank.get(c.doc) ?? 1 }));
+  }
+
+  /**
+   * 整页读：口径类问题的正确打法。
+   * 先按块算出页面分（复用手写权重），再按页取 topN，回整页原文 + 页内最相关的一节。
+   * 整页给模型，是为了让它看到"这一页的上下文"，而不是被切走的 400 字。
+   */
+  searchPages(query: string, topPages = 1, maxChars = 1400): PageHit[] {
+    const hits = this.search(query, { topK: Math.max(topPages * 3, 3), candidateK: 10 });
+    if (hits.length === 0) return [];
+
+    const best = new Map<string, RagHit>();
+    for (const h of hits) {
+      const cur = best.get(h.doc);
+      if (!cur || h.score > cur.score) best.set(h.doc, h);
+    }
+    return [...best.entries()]
+      .map(([doc, section]) => {
+        const info = this.pages.get(doc);
+        return {
+          doc,
+          hash: info?.hash ?? "",
+          stale: info?.stale ?? false,
+          sealedAt: info?.sealedAt ?? null,
+          outline: info?.outline ?? [],
+          pageScore: section.pageScore,
+          section,
+          text: (this.rawByDoc.get(doc) ?? section.text).slice(0, maxChars),
+        };
+      })
+      .sort((a, b) => b.pageScore - a.pageScore)
+      .slice(0, Math.max(topPages, 1));
   }
 }
