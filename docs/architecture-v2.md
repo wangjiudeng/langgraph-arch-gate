@@ -102,9 +102,19 @@ START → scan ──→ investigate ──→ architect ──→ gate ──�
 | 重复动作 | 同 tool + 同入参第二次出现 | 立即收敛，标"判定打转"（模型最爱重读同一文件） |
 | 决策失败 | 工具不在白名单 / JSON 解析失败 / 抛错 | 收敛到规则结论，不抛 500 |
 
-工具只有五个，**全部只读**：`list_files` / `read_file` / `search_code` / `search_docs` / `read_page`。
-路径必须落在仓库内且不在 `.git`、`.data` 白名单外，`../` 与绝对路径直接拒——**Agent 想改东西必须过闸门**，
-这就是"自主"和"可控"的分界线。
+工具按**风险分三档**，权限写死在工具声明里，不靠模型自觉：
+
+| 档 | 工具 | 行为 |
+|---|---|---|
+| read | `list_files` / `read_file` / `search_code` / `search_docs` / `read_page` | 直接执行 |
+| safe-write | `append_note` | 只新建 `docs/notes/*.md`，重名换名，永不覆盖 |
+| gated-write | `write_doc` | 只产出 `WriteRequest`（doc/section/content/reason/diff），**不落盘** |
+
+读路径必须落在仓库内且不在 `.git`、`.data`，`../` 与绝对路径直接拒。
+
+**写闭环**：`write_doc` → SSE `write-request` → 人点放行 → `POST /api/agent/write` →
+`applyWrite()` 落盘 → `resealDoc()` 只重封这一页（所以不会立刻 stale）→ `ragReady = null` 重建索引。
+驳回只记理由，文件一字不动。**子图没有任何写权限，写只发生在端点里**——这是"想改"与"改了"的边界。
 
 decider 是两个实现，共用一套契约：`RuleDecider`（零 Key、确定性、可单测，clone 下来就能演示循环）
 与 `LlmDecider`（有 Key 走真模型，输出不合规即收敛）。
@@ -327,6 +337,8 @@ query → BM25（中文 2-gram + 英文词）              ┘
 | POST | `/api/settings/test` | 真调一次模型 | Mock 时明确返回未连通 |
 | GET | `/api/rag/search` | 混合检索 | `q`、`topK`、`mode`（auto/page/chunk/both），返回 mode / reason / hits(pageRank,pageScore,stale) / pages |
 | GET | `/api/rag/stats` | 索引规模 | 文档数 / 块数 / 目录 |
+| GET | `/api/agent/write` | 待批写申请 | `sessionId` |
+| POST | `/api/agent/write` | 放行/驳回 | `sessionId`、`id`、`approve`、`comment`；放行后落盘并重封该页 |
 | GET | `/api/rag/structure` | 结构先行 | `{ docs, nav, pages, stale }`：页面清单 + 大纲 + 封存状态（导航页不参与打分） |
 | GET | `/api/health` | 健康检查 | 返回 provider、版本 |
 

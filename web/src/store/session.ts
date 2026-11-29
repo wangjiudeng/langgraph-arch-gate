@@ -48,6 +48,16 @@ export interface SettingsView {
 }
 
 /** RAG 命中：只在检索到够格的片段时才出现 */
+export interface WriteRequestView {
+  id: string;
+  doc: string;
+  section: string;
+  reason: string;
+  diff: string;
+  status?: "pending" | "submitting" | "approved" | "rejected";
+  error?: string;
+}
+
 export interface ReactStepView {
   step: number;
   tool: string;
@@ -108,6 +118,7 @@ export const state = reactive({
   memory: null as MemoryStatView | null,
   rag: null as RagView | null,
   react: null as null | { steps: ReactStepView[]; summary: string },
+  pendingWrites: [] as WriteRequestView[],
   usage: null as null | { level: string; ratio: number; total: number; budget: number; steps: string[] },
   connected: false,
   sending: false,
@@ -199,6 +210,12 @@ register("memory", (data) => {
 });
 
 /* v1.3：任务状态与决策层各走各的事件，面板分层渲染 */
+/** Agent 的写申请：只显示，不落盘，等用户点放行 */
+register("write-request", (data) => {
+  const items = Array.isArray(data.items) ? (data.items as WriteRequestView[]) : [];
+  state.pendingWrites = items.map((x) => ({ ...x, status: "pending" as const }));
+});
+
 /** ReAct 自查过程：Agent 每一步调了什么工具、为什么 */
 register("react", (data) => {
   const steps = Array.isArray(data.steps) ? (data.steps as ReactStepView[]) : [];
@@ -350,6 +367,35 @@ export async function sendMessage(text: string): Promise<void> {
     { sessionId: state.sessionId, userId: "local-user", message: trimmed },
     handlers,
   );
+}
+
+/** 放行 / 驳回一张写申请：批准才落盘，驳回只记理由 */
+export async function decideWrite(id: string, approve: boolean, comment = ""): Promise<void> {
+  const item = state.pendingWrites.find((x) => x.id === id);
+  if (!item || item.status === "submitting") return;
+  if (!approve && comment.trim().length < 2) {
+    item.error = "驳回要写清理由（至少 2 个字）";
+    return;
+  }
+  item.status = "submitting";
+  item.error = "";
+  const res = await fetch("/api/agent/write", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    // 写申请按 threadId 存（= snapshot.sessionId），闸门在场时用它更准
+    body: JSON.stringify({ sessionId: state.gate?.threadId ?? state.sessionId, id, approve, comment }),
+  }).catch(() => null);
+  const body = res ? ((await res.json().catch(() => null)) as { ok?: boolean; message?: string; error?: string } | null) : null;
+  if (body?.ok) {
+    item.status = approve ? "approved" : "rejected";
+    if (approve) item.error = body.message;
+    setTimeout(() => {
+      state.pendingWrites = state.pendingWrites.filter((x) => x.id !== id);
+    }, 2500);
+  } else {
+    item.status = "pending";
+    item.error = body?.error ?? "提交失败，稍后再试";
+  }
 }
 
 export async function submitGate(approved: boolean, comment = ""): Promise<void> {

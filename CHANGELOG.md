@@ -2,6 +2,30 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
+## [1.8.0] - 2026-11-29
+
+Agent 获得写权限，按风险分三档：读直接跑、草稿自动写、改现有页必须人放行。
+
+### Added
+
+- `src/tools/write.ts`：`prepareWriteDoc`（只算 diff 不落盘）/ `applyWrite`（放行后才写）/ `appendNote`（新建草稿页）
+- 工具权限档 `ToolRisk`：`read` / `safe-write` / `gated-write`，写死在各工具声明里
+- `write_doc`：改 `docs/*.md` 某小节，产出 `WriteRequest`（doc/section/content/reason/diff）
+- `GET /api/agent/write`（查待批）、`POST /api/agent/write`（放行/驳回）
+- 放行后 `resealDoc()` 只重封该页 + `ragReady = null` 重建索引，下一轮读到新内容
+- SSE `write-request` 事件；前端 `WriteCard.vue`（diff 预览 + 放行/驳回）
+- `tests/write.test.ts` 6 条：小节替换、申请不落盘、放行才写、三道校验、草稿不覆盖、子图只收集
+
+### Changed
+
+- `architect` 接真模型：有 Key 用 `provider.chat` 生成方案（失败回落规则模板），无 Key 仍走模板
+- `BuildOptions.provider` 支持 getter，设置页热切换模型后 architect 立刻生效
+- 子图收集到写申请即收口（不再"巡视"到重复动作才停）
+
+### Fixed
+
+- 写申请队列原为闭包内 Map，`handleRoute` 引用不到；改为模块级 `PENDING_WRITES`
+
 ## [1.7.0] - 2026-11-29
 
 图从纯线性升级为「固定骨架 + ReAct 子图」：调研段由 Agent 自主决定查什么。

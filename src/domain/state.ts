@@ -5,6 +5,7 @@
 import { Annotation } from "@langchain/langgraph";
 import type { Approval } from "./types";
 import type { ReactDecision, ReactStep } from "../graph/react/decider";
+import type { WriteRequest } from "../tools/write";
 
 export const ArchState = Annotation.Root({
   requirement: Annotation<string>(),
@@ -21,6 +22,8 @@ export const ArchState = Annotation.Root({
   pending: Annotation<ReactDecision | null>({ reducer: (_a, b) => b, default: () => null }),
   reactDone: Annotation<boolean>({ reducer: (_a, b) => b, default: () => false }),
   reactSummary: Annotation<string>({ reducer: (_a, b) => b, default: () => "" }),
+  /** Agent 想改现有页的申请单：只收集，不执行，等人放行 */
+  pendingWrites: Annotation<WriteRequest[]>({ reducer: (a, b) => a.concat(b), default: () => [] }),
 });
 
 export type State = typeof ArchState.State;

@@ -3,7 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.7.0-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.8.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
@@ -312,13 +312,46 @@ START → scan → investigate（decide ⇄ act，≤6 步）→ architect → g
 **为什么骨架不交给模型**：闸门（不可逆动作要过人）、落盘、驳回返工这三步，模型判断错一次代价就是改坏代码。
 所以分工是——不可逆处确定性，探索处自主性。
 
+## v1.8：Agent 能写，但改不动的要你点头
+
+v1.7 只给了读权限，Agent 只会出方案。这版补上"写"，并用**权限分级**而不是"全给或全不给"。
+
+| 工具 | 权限档 | 行为 |
+|---|---|---|
+| `list_files` / `read_file` / `search_code` / `search_docs` / `read_page` | read | 直接执行 |
+| `append_note` | safe-write | 只新建 `docs/notes/*.md` 草稿页，**永不覆盖已有文件**，自动执行并留痕 |
+| `write_doc` | **gated-write** | 改现有 wiki 页某小节：**不落盘**，只产出"写申请"（含 diff + 理由），等人放行 |
+
+闭环是这样走的：
+
+```
+Agent 发现问题 → write_doc 生成申请（diff: 旧 300 字 / 新 300 字）
+      → SSE write-request 推到前端 → 人点「放行，写入」
+      → POST /api/agent/write 落盘 → 只重封这一页（不惊动其它页）→ 索引重建
+```
+
+三个细节，都是"能讲得出"的点：
+
+- **放行才算已确认**：写成功后调 `resealDoc()` 只更新这一页的封存 hash，所以它不会立刻变成 `stale`；
+  驳回则只记理由，文件一个字不动；
+- **申请不落盘**：`prepareWriteDoc()` 只读文件、算 diff，写操作集中在 `applyWrite()`，由端点触发——
+  子图自己永远没有写权限，这是"Agent 想改"和"Agent 改了"的边界；
+- **草稿页可以自动写**：新结论先落 `docs/notes/`，重名自动换文件名，不覆盖任何现有文件；
+  等它被验证过，再走 `write_doc` 的放行流程改进正文。
+
+实测（本地无 Key，规则决策器）："给控制台加批量导入功能，并修正 memory-v3.md 里过时的预算口径"
+→ `write-request` 带 diff → 点放行 → `docs/rag-and-kg.md` 新增小节、`stale` 列表不含它。
+
+**为什么改现有页必须放行**：wiki 是"人和 Agent 共用的事实源"，Agent 自作主张改结论，比查不到更糟——
+下一轮它和其它 Agent 都会读到错的。所以规则是：**能自己记笔记，不能自己改结论。**
+
 ## 快速开始
 
 ```bash
 npm ci
 npm run demo      # 两个场景：评审通过 / 驳回后重写再通过
 npm run verify    # 7 条断言验收
-npm test          # 53 个单元测试
+npm test          # 59 个单元测试
 npm run typecheck # strict 类型检查
 ```
 
@@ -351,13 +384,13 @@ src/
 ├── config/    # settings.ts：模型配置落 .data/settings.json，接口只回打码值
 ├── rag/       # chunk（切块）/ bm25 / index（精确+BM25→RRF→页面聚合→跨页取节）/ route（意图分流）/ wiki（封存与 stale）
 ├── routing/   # 三层路由：规则短路 → 小模型分类 → 阈值兜底
-├── tools/     # 五个只读工具（list_files/read_file/search_code/search_docs/read_page）+ 路径沙箱
+├── tools/     # 五个只读工具 + 两个写工具（append_note 草稿 / write_doc 需放行）+ 路径沙箱
 ├── memory/    # types / store / assemble / extract / decision / score / tokens
 └── cli/       # demo.ts / verify.ts / eval-router.ts
 server/        # Fastify + SSE 端点
 web/           # Vite + Vue3 前端
 eval/          # 路由评估集（20 条）
-tests/         # 九组测试：graph / routing / memory / memory-v3 / server / rag / settings / wiki / react（53 条）
+tests/         # 十组测试：graph / routing / memory / memory-v3 / server / rag / settings / wiki / react / write（59 条）
 docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2.md / memory-v3.md / rag-and-kg.md
 ```
 
@@ -366,7 +399,9 @@ docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2
 - `MemorySaver` 仅进程内有效，进程退出即丢；跨进程需换 `SqliteSaver` / `PostgresSaver`
 - `architect` 未接 LLM，方案为规则模板（这是为了让流程可被任何人复现）
 - 知识层是手写页面 + 人工封存，没有页面编译（自动把新文档整理成一页 wiki）
-- ReAct 只做"调研"，工具全只读；没有写文件/执行命令类工具（那类动作必须走闸门）
+- 写权限分三档：读直接跑、草稿页自动写、改现有页必须人放行；仍没有执行命令类工具
+- 写申请队列在内存里，服务重启即丢（要持久化就落 `.data/agent/pending/`，没做）
+- 规则决策器提的写申请内容质量有限（只拼检索依据），真模型（`LlmDecider`）才有像样的改写建议
 - 无并发控制：同一 thread 并发 resume 会互相覆盖，生产需按 thread 加锁或队列串行化
 - 不引向量库 / Redis / 外部 embedding：检索走 tags 硬过滤 + 打分，接口留好，换实现不改上层
 - 记忆命中率是「英文/数字标识匹配」的粗口径，纯中文偏好暂不自动判定（不虚报命中）

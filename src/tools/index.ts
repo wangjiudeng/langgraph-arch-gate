@@ -8,6 +8,7 @@
  */
 import { readdir, readFile, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { appendNote, prepareWriteDoc, type WriteRequest } from "./write";
 
 /** 允许读的顶层目录：代码与文档，不含 .git / .data / 环境变量文件 */
 const ALLOWED_ROOTS = ["src", "server", "tests", "docs", "web/src", "package.json", "README.md", "tsconfig.json"];
@@ -17,11 +18,17 @@ const OUT_LIMIT = 1600;
 export interface ToolResult {
   ok: boolean;
   output: string;
+  /** gated-write 工具只产出申请单，不落盘 */
+  request?: WriteRequest;
 }
+
+/** 三档权限：读直接跑、写草稿自动跑、改现有页必须人放行 */
+export type ToolRisk = "read" | "safe-write" | "gated-write";
 
 export interface Tool {
   name: string;
   description: string;
+  risk?: ToolRisk;
   run(input: string): Promise<ToolResult>;
 }
 
@@ -44,6 +51,8 @@ function clip(text: string, limit = OUT_LIMIT): string {
 
 export interface ToolContext {
   root?: string;
+  /** 写操作留痕（谁改了哪页、理由、时间） */
+  audit?: (entry: Record<string, unknown>) => Promise<void>;
   /** 文档检索：由 server 注入，复用 RagIndex，避免工具层再建一份索引 */
   searchDocs?: (q: string, topK: number) => Array<{ doc: string; heading: string; text: string; score: number }>;
 }
@@ -143,5 +152,27 @@ export function createTools(ctx: ToolContext = {}): Tool[] {
     },
   };
 
-  return [listFiles, readRepoFile, searchCode, searchDocs, readDocPage];
+  // —— 写：草稿自动落，改现有页只出申请 ——
+  const appendNoteTool: Tool = {
+    name: "append_note",
+    description: "把新结论写成 docs/notes 草稿页（新建，不覆盖任何现有文件）",
+    risk: "safe-write",
+    async run(input) {
+      const r = await appendNote({ root, audit: ctx.audit }, input);
+      return { ok: r.ok, output: r.output };
+    },
+  };
+
+  const writeDocTool: Tool = {
+    name: "write_doc",
+    description:
+      '申请修改现有 wiki 页的某个小节，参数 JSON：{"doc":"x.md","section":"小节名","content":"新内容","reason":"为什么"}。不会立刻生效，要人放行',
+    risk: "gated-write",
+    async run(input) {
+      const r = await prepareWriteDoc({ root, audit: ctx.audit }, input);
+      return { ok: r.ok, output: r.output, request: r.request };
+    },
+  };
+
+  return [listFiles, readRepoFile, searchCode, searchDocs, readDocPage, appendNoteTool, writeDocTool];
 }

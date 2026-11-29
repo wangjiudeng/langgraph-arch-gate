@@ -5,7 +5,7 @@
 import { StateGraph, START, END } from "@langchain/langgraph";
 import { ArchState } from "../domain/state";
 import { scanNode } from "./nodes/scan";
-import { architectNode } from "./nodes/architect";
+import { createArchitectNode, type ProviderSource } from "./nodes/architect";
 import { gateNode } from "./nodes/gate";
 import { applyNode } from "./nodes/apply";
 import { reviseNode } from "./nodes/revise";
@@ -14,6 +14,7 @@ import { createCheckpointer, type CheckpointerKind } from "../infra/checkpointer
 import { buildInvestigate } from "./react/subgraph";
 import { RuleDecider, type Decider } from "./react/decider";
 import { createTools, type Tool, type ToolContext } from "../tools";
+
 
 export interface BuildOptions {
   checkpointer?: CheckpointerKind;
@@ -25,6 +26,8 @@ export interface BuildOptions {
   maxReactSteps?: number;
   /** 知识库检索：注入了 search_docs 才是真查（CLI/server 各自把 RagIndex 接进来） */
   searchDocs?: ToolContext["searchDocs"];
+  /** 真模型：有它 architect 才"自己写方案"，否则走规则模板 */
+  provider?: ProviderSource;
 }
 
 export function buildGraph(options: BuildOptions = {}) {
@@ -38,7 +41,7 @@ export function buildGraph(options: BuildOptions = {}) {
   const graph = new StateGraph(ArchState)
     .addNode("scan", scanNode)
     .addNode("investigate", investigate)
-    .addNode("architect", architectNode)
+    .addNode("architect", createArchitectNode(options.provider))
     .addNode("gate", gateNode)
     .addNode("apply", applyNode)
     .addNode("revise", reviseNode)

@@ -76,6 +76,24 @@ export class RuleDecider implements Decider {
       }
       return { kind: "tool", tool: "list_files", input: "src", thought: "没有可搜的标识符，先看代码结构" };
     }
+    // 修正类需求：已经读到页、观察里有可依据的内容 → 提一张改页申请，等人放行
+    const wantsFix = /修正|更正|更新文档|改文档|改掉|过时|不对|错了/.test(ctx.requirement);
+    if (wantsFix && docHitPage && n >= 2) {
+      const page = docHitPage.slice(5);
+      const evidence = ctx.findings.filter((f) => f.startsWith("检索:")).join("；") || ctx.findings.join("；");
+      return {
+        kind: "tool",
+        tool: "write_doc",
+        input: JSON.stringify({
+          doc: page,
+          section: "待补充：本轮核实结论",
+          content: `（Agent 自查建议补充，待人工确认口径）依据：${evidence.slice(0, 400)}`,
+          reason: `规则决策器发现文档可能过时：${ctx.requirement.slice(0, 60)}`,
+        }),
+        thought: "文档与当前事实不一致，提一张改页申请，交人判断",
+      };
+    }
+
     if (n === 2 && !docMiss && !docHitPage) {
       const kw = keywords(ctx.requirement);
       if (kw.length > 1) {

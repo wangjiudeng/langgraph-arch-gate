@@ -23,7 +23,11 @@ import { isFactActive, newTurn, type MemorySnapshot } from "../src/memory/types"
 import { SettingsStore, toPublic } from "../src/config/settings";
 import { RagIndex, RELEVANT_COVERAGE } from "../src/rag/index";
 import { classifyRagMode, type RagMode } from "../src/rag/route";
-import { MANIFEST_NAME, readManifest } from "../src/rag/wiki";
+import { MANIFEST_NAME, readManifest, resealDoc } from "../src/rag/wiki";
+import { applyWrite, type WriteRequest } from "../src/tools/write";
+
+/** Agent 写申请（等人放行的队列）：内存即可，重启丢是已知边界 */
+const PENDING_WRITES = new Map<string, WriteRequest[]>();
 import { startSse } from "./sse";
 
 const SYSTEM_PROMPT = [
@@ -72,6 +76,8 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   const settingsStore = deps.settingsStore ?? new SettingsStore(deps.settingsPath);
   // ReAct 段接上真知识库；索引还没建好时 search_docs 返回空，不阻断主流程
   const graph = buildGraph({
+    // 传 getter：设置页热切换模型后，architect 立刻用新的那个
+    provider: () => provider,
     searchDocs: (q, topK) =>
       rag.size === 0 ? [] : rag.search(q, { topK }).map((h) => ({ doc: h.doc, heading: h.heading, text: h.text, score: h.score })),
   });
@@ -112,7 +118,7 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
 
   app.get("/api/health", async () => {
     const p = await getProvider();
-    return { ok: true, provider: p.name, model: p.model, version: "1.7.0" };
+    return { ok: true, provider: p.name, model: p.model, version: "1.8.0" };
   });
 
   app.post("/api/chat", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -373,6 +379,37 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   /* ---------- v1.4 RAG：混合检索（精确 + BM25 → RRF → 启发式重排） ---------- */
 
   // 结构先行：先给目录，再让调用方挑页，别一上来就整库检索
+  // —— Agent 写申请：只收集，等人放行；放行后落盘并重封该页 ——
+  app.get("/api/agent/write", async (req: FastifyRequest) => {
+    const { sessionId = "" } = req.query as { sessionId?: string };
+    return { pending: PENDING_WRITES.get(sessionId) ?? [] };
+  });
+
+  app.post("/api/agent/write", async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body ?? {}) as { sessionId?: string; id?: string; approve?: boolean; comment?: string };
+    const sessionId = String(body.sessionId ?? "").trim();
+    const id = String(body.id ?? "").trim();
+    const list = PENDING_WRITES.get(sessionId) ?? [];
+    const item = list.find((x) => x.id === id);
+    if (!item) return reply.code(404).send({ error: "没有这条写申请（可能已处理或服务重启过）" });
+
+    const rest = list.filter((x) => x.id !== id);
+    if (rest.length > 0) PENDING_WRITES.set(sessionId, rest);
+    else PENDING_WRITES.delete(sessionId);
+
+    if (body.approve !== true) {
+      return reply.send({ ok: true, rejected: true, id, comment: String(body.comment ?? "") });
+    }
+
+    const result = await applyWrite({ root: process.cwd() }, item);
+    if (result.ok) {
+      // 人放行过的改动才算"已确认"：重封这一页，别让它立刻变成 stale
+      await resealDoc(join(process.cwd(), "docs"), join(process.cwd(), "docs", MANIFEST_NAME), item.doc).catch(() => undefined);
+      ragReady = null; // 索引重建，下次检索读到的就是新内容
+    }
+    return reply.send(result);
+  });
+
   app.get("/api/rag/structure", async () => {
     await ensureRag();
     const st = rag.structure();
@@ -473,6 +510,20 @@ async function handleRoute(args: HandleArgs): Promise<void> {
       { requirement: message },
       { configurable: { thread_id: snapshot.sessionId } },
     );
+    // 写申请：Agent 只提申请，不落盘；人放行后走 /api/agent/write
+    if (result.pendingWrites.length > 0) {
+      PENDING_WRITES.set(snapshot.sessionId, result.pendingWrites);
+      sink.send("write-request", {
+        items: result.pendingWrites.map((w) => ({
+          id: w.id,
+          doc: w.doc,
+          section: w.section,
+          reason: w.reason,
+          diff: w.diff,
+        })),
+      });
+    }
+
     // Agent 自查过程：每一步用了什么工具、为什么、看到什么，都回给前端
     if (result.investigation.length > 0) {
       sink.send("react", {

@@ -7,10 +7,13 @@
  * 3. 决策失败兜底：模型给了不存在的工具 / JSON 解析失败 / 超时 → 收敛，不抛错。
  *
  * 图是通用的：decider 换掉（规则 → 真模型）行为就变，循环结构不变。
+ *
+ * 写操作分两档：safe-write（草稿页）自动落；gated-write（改现有页）只收集申请单到
+ * `pendingWrites`，由 server 发给人放行——子图自己绝不落盘。
  */
 import { END, START, StateGraph } from "@langchain/langgraph";
 import { ArchState, type State } from "../../domain/state";
-import type { Tool } from "../../tools";
+import type { Tool, ToolResult } from "../../tools";
 import type { Decider, ReactStep } from "./decider";
 
 export interface InvestigateOptions {
@@ -51,6 +54,12 @@ export function buildInvestigate(options: InvestigateOptions) {
       tools: options.tools.map((t) => t.name),
     };
 
+    // 已提交写申请：调研阶段的目的达到了，不许再"巡视"下去
+    if (state.pendingWrites.length > 0) {
+      const said = `已提 ${state.pendingWrites.length} 张写申请，等人工放行`;
+      return { pending: { kind: "done" as const, summary: said }, reactDone: true, reactSummary: said };
+    }
+
     // 刹车 1：步数上限
     if (state.investigation.length >= maxSteps) {
       return {
@@ -83,7 +92,7 @@ export function buildInvestigate(options: InvestigateOptions) {
     const plan = state.pending;
     if (!plan || plan.kind !== "tool") return {};
     const tool = byName.get(plan.tool)!;
-    const res = await tool.run(plan.input).catch((err: unknown) => ({
+    const res: ToolResult = await tool.run(plan.input).catch((err: unknown) => ({
       ok: false,
       output: `工具异常：${err instanceof Error ? err.message : String(err)}`,
     }));
@@ -93,9 +102,20 @@ export function buildInvestigate(options: InvestigateOptions) {
       tool: plan.tool,
       input: plan.input,
       thought: plan.thought,
-      ok: res.ok,
+      ok: res.ok || Boolean(res.request),
       output: clip(res.output),
     };
+
+    // gated-write：只收集申请，不落盘
+    if (res.request) {
+      return {
+        investigation: [step],
+        findings: [`写申请:${res.request.doc}·${res.request.section}`],
+        pendingWrites: [res.request],
+        pending: null,
+      };
+    }
+
     return {
       investigation: [step],
       findings: findingsFrom(plan.tool, res.output),

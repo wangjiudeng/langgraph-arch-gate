@@ -43,6 +43,15 @@ export async function readManifest(path: string): Promise<WikiManifest> {
   }
 }
 
+/** 人放行了一次页面修改之后，只重封这一页（不惊动其它页） */
+export async function resealDoc(dir: string, manifestPath: string, doc: string): Promise<WikiManifest> {
+  const manifest = await readManifest(manifestPath);
+  const raw = await readFile(join(dir, doc), "utf8");
+  manifest[doc] = { hash: contentHash(raw), sealedAt: new Date().toISOString() };
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  return manifest;
+}
+
 /** 扫一遍页面，把所有页重新封存（人审完页面后跑一次，等价于"确认这版是准的"） */
 export async function sealDir(dir: string, manifestPath: string): Promise<WikiManifest> {
   const files = (await readdir(dir)).filter((f) => extname(f) === ".md" && f !== "index.md").sort();

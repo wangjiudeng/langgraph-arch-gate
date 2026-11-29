@@ -10,6 +10,7 @@ import {
 } from "./store/session";
 import MessageBubble from "./components/MessageBubble.vue";
 import GateCard from "./components/GateCard.vue";
+import WriteCard from "./components/WriteCard.vue";
 import ToolStatus from "./components/ToolStatus.vue";
 import MemoryPanel from "./components/MemoryPanel.vue";
 import SettingsDrawer from "./components/SettingsDrawer.vue";
@@ -59,7 +60,7 @@ onMounted(() => {
       <div class="brand">
         <span class="dot" />
         <strong>架构闸门</strong>
-        <span class="muted">Agent 交付闭环 · v1.4</span>
+        <span class="muted">Agent 交付闭环 · v1.7</span>
       </div>
       <div class="top-actions">
         <ToolStatus />
@@ -75,6 +76,7 @@ onMounted(() => {
             <code>把登录页改成暗色主题</code>
           </p>
           <MessageBubble v-for="m in state.messages" :key="m.id" :message="m" />
+          <WriteCard />
           <GateCard />
           <p v-if="state.lastError" class="err">
             {{ state.lastError }}
