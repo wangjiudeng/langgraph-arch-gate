@@ -103,7 +103,7 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
 
   app.get("/api/health", async () => {
     const p = await getProvider();
-    return { ok: true, provider: p.name, model: p.model, version: "1.4.0" };
+    return { ok: true, provider: p.name, model: p.model, version: "1.5.0" };
   });
 
   app.post("/api/chat", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -363,6 +363,13 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
 
   /* ---------- v1.4 RAG：混合检索（精确 + BM25 → RRF → 启发式重排） ---------- */
 
+  // 结构先行：先给目录，再让调用方挑页，别一上来就整库检索
+  app.get("/api/rag/structure", async () => {
+    await ensureRag();
+    const st = rag.structure();
+    return { docs: st.docs, nav: st.nav.slice(0, 2000), chunks: rag.size };
+  });
+
   app.get("/api/rag/stats", async () => {
     await ensureRag();
     return { docs: rag.docs, chunks: rag.size, dir: ragDir };
@@ -382,6 +389,8 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
         heading: h.heading,
         text: h.text.slice(0, 240),
         score: h.score,
+        pageRank: h.pageRank,
+        pageScore: h.pageScore,
         signals: h.signals,
       })),
     });

@@ -78,3 +78,34 @@ test("topK 生效、空 query 返回空", () => {
 test("exactTerms 会摘引号短语和英文标识符", () => {
   assert.deepEqual(exactTerms('"渐进式披露" 和 MemorySaver'), ["渐进式披露", "MemorySaver"]);
 });
+
+test("页面优先：同页的块聚在一起，页面最高分决定位次", () => {
+  const idx = new RagIndex();
+  idx.loadTexts([
+    {
+      doc: "a.md",
+      raw: "## 甲\n闸门中断后靠 Checkpointer 恢复，主题是恢复。\n\n## 乙\n闸门中断主题也提到恢复与状态，仍是恢复相关。",
+    },
+    {
+      doc: "b.md",
+      raw: "## 丙\nMemorySaver 跨进程无效，必须换 SqliteSaver，这是唯一结论。",
+    },
+  ]);
+  const hits = idx.search("MemorySaver 跨进程 恢复", { topK: 3 });
+  assert.equal(hits[0]?.doc, "b.md", "强命中页应当排第一");
+  const samePage = hits.filter((h) => h.doc === hits[0]?.doc);
+  assert.ok(samePage.every((h) => h.pageRank === hits[0]?.pageRank), "同页块共享页面排名");
+});
+
+test("结构先行：index.md 只当目录，不参与检索打分", () => {
+  const idx = new RagIndex();
+  idx.loadTexts([
+    { doc: "index.md", raw: "# 目录\n- 闸门：见 a.md\n- 记忆：见 b.md\n- 检索：见 c.md" },
+    { doc: "a.md", raw: "## 闸门\n图在 gate 中断，靠 Checkpointer 存档。" },
+  ]);
+  const st = idx.structure();
+  assert.deepEqual(st.docs, ["a.md"], "导航页不出现在检索文档列表里");
+  assert.ok(st.nav.includes("闸门"), "目录原文可读");
+  const hits = idx.search("目录 闸门 记忆", { topK: 3 });
+  assert.ok(hits.every((h) => h.doc !== "index.md"), "导航页不许被当证据捞出来");
+});

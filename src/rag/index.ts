@@ -21,6 +21,9 @@ export interface RagHit {
   score: number;
   /** 是否够格当依据注入：coverage 过线，或强标识符命中一半以上 */
   relevant: boolean;
+  /** 所属页面（wiki 的检索单元）在本次查询里的排名与分数 */
+  pageRank: number;
+  pageScore: number;
   signals: {
     bm25Rank: number | null;
     bm25Raw: number;
@@ -65,6 +68,8 @@ export class RagIndex {
   private byId = new Map<string, Chunk>();
   private bm25 = new Bm25Index();
   private loadedDocs = 0;
+  /** 导航页（index.md）：只当"结构先行"的路由入口，不参与检索打分 */
+  private navText = "";
 
   get size(): number {
     return this.chunks.length;
@@ -74,20 +79,31 @@ export class RagIndex {
     return this.loadedDocs;
   }
 
+  /** 结构先行：先拿目录，再读页——直接对整库提问更贵也更糊 */
+  structure(): { docs: string[]; nav: string } {
+    const docs = [...new Set(this.chunks.map((c) => c.doc))];
+    return { docs, nav: this.navText };
+  }
+
   async loadDir(dir: string): Promise<void> {
     const files = (await readdir(dir)).filter((f) => extname(f) === ".md").sort();
     const chunks: Chunk[] = [];
     for (const f of files) {
       const raw = await readFile(join(dir, f), "utf8");
       if (raw.trim().length < 40) continue;
-      chunks.push(...chunkMarkdown(f, raw));
+      if (f === "index.md") this.navText = raw;
+      else chunks.push(...chunkMarkdown(f, raw));
     }
     this.setChunks(chunks, files.length);
   }
 
   /** 测试用：直接喂文本，不走磁盘 */
   loadTexts(texts: Array<{ doc: string; raw: string }>): void {
-    const chunks = texts.flatMap((t) => chunkMarkdown(t.doc, t.raw));
+    const chunks: Chunk[] = [];
+    for (const t of texts) {
+      if (t.doc === "index.md") this.navText = t.raw;
+      else chunks.push(...chunkMarkdown(t.doc, t.raw));
+    }
     this.setChunks(chunks, texts.length);
   }
 
@@ -141,7 +157,8 @@ export class RagIndex {
     const bmRawById = new Map(bmHits.map((h) => [h.id, h.score]));
     const exactById = new Map(exactRanked.map((h) => [h.id, h]));
 
-    const candidates: RagHit[] = [...fused.entries()].map(([id, rrf]) => {
+    type PartialHit = Omit<RagHit, "pageRank" | "pageScore">;
+    const candidates: PartialHit[] = [...fused.entries()].map(([id, rrf]) => {
       const c = this.byId.get(id)!;
       const docTokens = tokenize(`${c.heading}\n${c.text}`);
       const covered = new Set<string>();
@@ -187,6 +204,41 @@ export class RagIndex {
       };
     });
 
-    return candidates.sort((a, b) => b.score - a.score).slice(0, topK);
+    // 页面优先：wiki 的检索单元是页面，不是块。
+    // 同一页的块聚在一起排（页面最高分决定它的位次），避免 answer 拼出三段同一页、
+    // 却漏掉另一页的关键一节。
+    const pageBest = new Map<string, number>();
+    for (const c of candidates) {
+      pageBest.set(c.doc, Math.max(pageBest.get(c.doc) ?? 0, c.score));
+    }
+    const scored = candidates
+      .map((c) => ({ ...c, pageScore: Number((pageBest.get(c.doc) ?? c.score).toFixed(4)) }))
+      .sort((a, b) => b.pageScore - a.pageScore || b.score - a.score);
+
+    // 轮流取页：先保证每页出一节，名额还有剩再补各页第二块。
+    // 一条 query 命中同一页三节，信息是重复的；三页各一节才是真的覆盖。
+    const groups = new Map<string, typeof scored>();
+    for (const c of scored) {
+      const g = groups.get(c.doc) ?? [];
+      g.push(c);
+      groups.set(c.doc, g);
+    }
+    const pageOrder = [...groups.keys()];
+    const picked: typeof scored = [];
+    for (let round = 0; picked.length < topK; round += 1) {
+      let added = false;
+      for (const doc of pageOrder) {
+        const g = groups.get(doc)!;
+        if (round < g.length && picked.length < topK) {
+          picked.push(g[round]!);
+          added = true;
+        }
+      }
+      if (!added) break;
+    }
+
+    const pageRank = new Map<string, number>();
+    for (const doc of pageOrder) pageRank.set(doc, pageRank.size + 1);
+    return picked.map((c) => ({ ...c, pageRank: pageRank.get(c.doc) ?? 1 }));
   }
 }

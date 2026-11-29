@@ -295,8 +295,9 @@ query → BM25（中文 2-gram + 英文词）              ┘
 | GET | `/api/settings` | 读模型配置（打码） | 含 `active` 当前生效 provider |
 | PUT | `/api/settings` | 保存并热切换 | 空 `apiKey` 表示不改 |
 | POST | `/api/settings/test` | 真调一次模型 | Mock 时明确返回未连通 |
-| GET | `/api/rag/search` | 混合检索 | `q`、`topK`，返回 score 与 signals |
+| GET | `/api/rag/search` | 混合检索 | `q`、`topK`，返回 score / pageRank / pageScore / signals |
 | GET | `/api/rag/stats` | 索引规模 | 文档数 / 块数 / 目录 |
+| GET | `/api/rag/structure` | 结构先行 | `{ docs, nav }`：页面清单 + 导航页原文（导航页不参与打分） |
 | GET | `/api/health` | 健康检查 | 返回 provider、版本 |
 
 ### SSE 事件协议

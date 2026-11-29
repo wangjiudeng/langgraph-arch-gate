@@ -2,6 +2,28 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
+## [1.5.0] - 2026-11-29
+
+知识层从「块 RAG」升级为「页面优先（wiki 形态）」：检索单元是页面，不是 chunk。
+
+### Added
+
+- `docs/index.md`：wiki 首页（页面清单 + 一句话摘要 + 三条约定），人和 agent 共用的目录
+- `RagIndex.structure()` → `{ docs, nav }`：结构先行，先给目录再挑页
+- `GET /api/rag/structure`：目录与页面清单的 HTTP 入口
+- `RagHit.pageRank` / `pageScore`：本条证据属于第几篇页面、该页面分多少
+- `tests/rag.test.ts` +2：页面聚合定序、导航页不参与打分
+
+### Changed
+
+- 排序由「块分排序」改为「页面聚合定序 + 跨页轮流取一节」：topK=3 出三页各一节，不再同页堆三块
+- `limit role=system` 里的检索资料带页面名，回答可指回「哪一篇 · 哪一节」
+- `docs/rag-and-kg.md` 新增 §5「LLM Wiki」，原 §5/§6 顺延为 §6/§7
+
+### Fixed
+
+- `index.md` 曾被当普通文档切块参与打分，会把真正的页面顶掉；现在只做目录
+
 ## [1.4.0] - 2026-11-29
 
 补齐「能被别人接手用」和「RAG 追问答得上」：设置页热切换模型、长期记忆人工编辑、混合检索。

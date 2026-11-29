@@ -3,7 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.4.0-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
@@ -211,6 +211,39 @@ query → BM25（中文 2-gram）  ┘
 
 **没做的（面试照实说）**：没有向量通道（没 key 就没 embedding，假向量是自欺，接口留了 `VectorChannel` 位）、
 没有 cross-encoder 真重排（现在是覆盖率 + 标题 + 强标识符的启发式打分）、没有增量重建。
+
+## v1.5：把知识层从「块 RAG」改成「页面优先」
+
+这一版是概念纠偏：知识层不是"一堆 chunk"，而是**一页一页的 wiki**。
+检索单元从块改成页面，`docs/index.md` 当目录页，先拿结构再取证据。
+
+```
+docs/index.md（目录页，不参与打分）
+      │  structure() → { docs, nav }
+      ▼
+按页面聚合分数 → 按页面定序 → 跨页轮流取一节 → pageRank / pageScore
+```
+
+三条硬约束：
+
+- **导航页不许当证据**：`index.md` 的文本不切块、不打分，只通过 `GET /api/rag/structure` 以目录形式返回。
+  否则「怎么设计记忆」这种问题会被目录页已命中一次，把真正的页面顶掉；
+- **跨页轮流取，不做同页堆叠**：先保证每页出一节，名额还有剩再补各页第二块。
+  一条 query 命中同一页三节，信息是重复的；三页各一节才是真覆盖；
+- **页面分可解释**：`pageScore` = 该页所有块里的最高块分，`pageRank` = 页面在本次查询的名次，
+  前端和日志都能直接说「这段证据来自第 2 篇页面」。
+
+实测（5 篇 61 块）：
+
+| query | 结果 |
+|---|---|
+| `MemorySaver 跨进程` | 三篇各一节：architecture.md 0.6678 / memory-v3.md 0.6677 / rag-and-kg.md 0.6603 |
+| `wiki 和 RAG 区别` | rag-and-kg.md §5.1、architecture-v2.md §6.1、rag-and-kg.md §5（第 1 页补第二块） |
+| `今天天气不错` | 空召回，不注入 |
+
+**为什么不是"上向量库就完事"**：wiki 的价值在**入库时把理解做完**——一页讲一个主题、页面互链、人能 review。
+块 RAG 把理解推到查询时，靠相似度碰运气；页面优先是把「结构」这一层显式化，代价是入库要花人工。
+面试时这条要能说成一句：*正确性优先的知识用页面，覆盖率优先的档案用检索，多数团队最后是两者混着用*。
 
 ## 快速开始
 
