@@ -1,14 +1,24 @@
 /**
  * 记忆装配：按 token 水位动态压缩，不按轮次。
- * 三条铁律：
+ * 五条铁律：
  *   1. 触发看水位，轮次只当护栏；
  *   2. 压缩按阶梯走，不许越级；
- *   3. system 段永不裁剪。
+ *   3. system 段永不裁剪；
+ *   4. pinned 事实（关键约束）任何水位都不裁；
+ *   5. 偏好只取 top 3，前提是先按 tags 硬过滤过——宁可少给，不给错。
  */
 import type { LlmMessage } from "../llm/types";
 import { CONSERVATIVE_RATIO, estimateTokens } from "./tokens";
 import { foldTurn } from "./extract";
-import type { EpisodicSummary, Fact, Turn } from "./types";
+import { scoreFact } from "./score";
+import {
+  isFactActive,
+  type EpisodicSummary,
+  type Fact,
+  type MemoryUsageStat,
+  type TaskState,
+  type Turn,
+} from "./types";
 
 export interface Budget {
   /** 模型上下文窗口 */
@@ -17,7 +27,11 @@ export interface Budget {
   safety: number;
 }
 
-export const DEFAULT_BUDGET: Budget = { contextWindow: 8192, safety: 0.8 };
+/**
+ * safety 0.7 而不是 0.8：0.8 只算了输入，没给输出留空间。
+ * 真实模型 max_tokens 一般占窗口 20%~30%，输入吃满 80% 会直接把输出挤掉。
+ */
+export const DEFAULT_BUDGET: Budget = { contextWindow: 8192, safety: 0.7 };
 
 export type Level = "green" | "yellow" | "orange" | "red";
 
@@ -27,7 +41,9 @@ export interface AssembleInput {
   summary: EpisodicSummary;
   facts: Fact[];
   toolResults?: string[];
+  taskState?: TaskState;
   budget?: Partial<Budget>;
+  now?: number;
 }
 
 export interface Assembled {
@@ -43,9 +59,11 @@ export interface Assembled {
   summary: EpisodicSummary;
   turns: Turn[];
   facts: Fact[];
+  memoryStat: MemoryUsageStat;
 }
 
 const QUOTA = { facts: 0.15, summary: 0.2, tools: 0.2, turns: 0.25, reserve: 0.05 };
+const FACT_TOP_K = 3;
 const SUMMARY_MARK = "…（已摘要";
 
 function summarizeToolResult(raw: string): string {
@@ -84,13 +102,52 @@ function takeRecentTurns(turns: Turn[], quotaTokens: number): Turn[] {
   return kept;
 }
 
-function composeSystem(base: string, facts: Fact[], summary: EpisodicSummary): string {
+/** 偏好取舍：pinned 保底 + 其余按打分取 top 3，且必须先过 active 过滤 */
+function pickFacts(facts: Fact[], now: number): { kept: Fact[]; dropped: number } {
+  const active = facts.filter((f) => isFactActive(f, now) && f.confidence >= 0.5);
+  const pinned = active.filter((f) => f.pinned);
+  const ranked = active
+    .filter((f) => !f.pinned)
+    .sort((a, b) => scoreFact(b, now) - scoreFact(a, now))
+    .slice(0, FACT_TOP_K);
+  return { kept: [...pinned, ...ranked], dropped: active.length - pinned.length - ranked.length };
+}
+
+function composeTaskState(taskState: TaskState | undefined): string {
+  if (!taskState || taskState.phase === "idle") return "";
+  const lines = [`阶段：${taskState.phase}`];
+  if (taskState.goal) lines.push(`目标：${taskState.goal}`);
+  if (taskState.progress.length) lines.push(`已推进：${taskState.progress.join(" → ")}`);
+  if (taskState.blockedBy) lines.push(`卡在：${taskState.blockedBy}`);
+  if (taskState.pendingApprovals > 0) lines.push(`待确认：${taskState.pendingApprovals} 项`);
+  return `【任务状态】\n${lines.join("\n")}`;
+}
+
+function composeSystem(
+  base: string,
+  facts: Fact[],
+  summary: EpisodicSummary,
+  taskState: TaskState | undefined,
+): string {
   const parts = [base.trim()];
   if (facts.length > 0) {
-    parts.push(
-      `【长期偏好】\n${facts.map((f) => `- ${f.key}：${f.value}（置信度 ${f.confidence}）`).join("\n")}`,
-    );
+    const pinned = facts.filter((f) => f.pinned);
+    const rest = facts.filter((f) => !f.pinned);
+    const blocks: string[] = [];
+    if (pinned.length > 0) {
+      blocks.push(`【硬约束·不可违背】\n${pinned.map((f) => `- ${f.value}`).join("\n")}`);
+    }
+    if (rest.length > 0) {
+      blocks.push(
+        `【长期偏好】\n${rest
+          .map((f) => `- ${f.key}：${f.value}（置信度 ${f.confidence}，v${f.version ?? 1}）`)
+          .join("\n")}`,
+      );
+    }
+    parts.push(blocks.join("\n"));
   }
+  const state = composeTaskState(taskState);
+  if (state) parts.push(state);
   const body: string[] = [];
   if (summary.goal) body.push(`目标：${summary.goal}`);
   if (summary.decisions.length) body.push(`已确认：${summary.decisions.join("；")}`);
@@ -104,15 +161,16 @@ export function assembleMemory(input: AssembleInput): Assembled {
   const budget: Budget = { ...DEFAULT_BUDGET, ...(input.budget ?? {}) };
   const window = budget.contextWindow * budget.safety;
   const reserve = Math.round(window * QUOTA.reserve);
+  const now = input.now ?? Date.now();
 
-  let facts = [...input.facts]
-    .filter((f) => f.confidence >= 0.7)
-    .sort((a, b) => b.confidence - a.confidence)
-    .slice(0, 5);
+  const picked = pickFacts(input.facts, now);
+  let facts = picked.kept;
   let summary: EpisodicSummary = { ...input.summary };
   let tools = [...(input.toolResults ?? [])];
   let turns = takeRecentTurns(input.turns, window * QUOTA.turns);
   const steps: string[] = [];
+
+  if (picked.dropped > 0) steps.push("retrieve-top-k");
 
   // 单段配额：超了先在本段内收敛
   if (summaryTokens(summary) > window * QUOTA.summary) {
@@ -156,8 +214,9 @@ export function assembleMemory(input: AssembleInput): Assembled {
     } else if (summary.notes.length > 3 || summary.files.length > 5) {
       summary = trimSummary(summary);
       steps.push("trim-summary");
-    } else if (facts.length > 2) {
-      facts = facts.slice(0, 2);
+    } else if (facts.some((f) => !f.pinned)) {
+      // 只裁非 pinned；关键约束留在原处，哪怕水位红
+      facts = facts.filter((f) => f.pinned);
       steps.push("drop-facts");
     } else if (turns.length > 1) {
       const oldest = turns[0];
@@ -186,11 +245,20 @@ export function assembleMemory(input: AssembleInput): Assembled {
   }
 
   const messages: LlmMessage[] = [
-    { role: "system", content: composeSystem(input.system, facts, summary) },
+    { role: "system", content: composeSystem(input.system, facts, summary, input.taskState) },
     ...turns.map<LlmMessage>((t) => ({ role: t.role, content: t.content })),
   ];
 
   const level = levelOf(m.ratio);
+  const memoryStat: MemoryUsageStat = {
+    injected: facts.length,
+    pinned: facts.filter((f) => f.pinned).length,
+    hit: 0,
+    wasted: 0,
+    hitRate: 0,
+    wasteRate: 0,
+  };
+
   return {
     messages,
     level,
@@ -199,5 +267,6 @@ export function assembleMemory(input: AssembleInput): Assembled {
     summary,
     turns,
     facts,
+    memoryStat,
   };
 }

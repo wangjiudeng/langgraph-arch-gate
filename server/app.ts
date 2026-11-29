@@ -1,6 +1,9 @@
 /**
  * 后端入口：只做协议转换与编排，业务在 core。
  * 端点：/api/chat、/api/gate/:threadId、/api/memory/:sessionId、/api/health
+ *
+ * v1.3：记忆按三层取用——检索走 retrieveFacts（硬过滤 + top_k），
+ * 闸门结论落决策层，成功才进知识层；done 事件带记忆命中率指标。
  */
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { buildGraph, Command } from "../src/index";
@@ -8,9 +11,11 @@ import { createProvider, MockProvider, type LlmProvider } from "../src/llm/index
 import { routeMessage, type RouteDecision } from "../src/routing/router";
 import { FileMemoryStore, type MemoryStore } from "../src/memory/store";
 import { assembleMemory } from "../src/memory/assemble";
-import { extractFacts, updateSummary } from "../src/memory/extract";
+import { extractFacts, inferTags, toTaskState, updateSummary } from "../src/memory/extract";
 import { estimateTokens } from "../src/memory/tokens";
-import { newTurn, type MemorySnapshot } from "../src/memory/types";
+import { scoreMemoryUsage } from "../src/memory/score";
+import { buildDecision, qualifiesAsKnowledge } from "../src/memory/decision";
+import { isFactActive, newTurn, type MemorySnapshot } from "../src/memory/types";
 import { startSse } from "./sse";
 
 const SYSTEM_PROMPT = [
@@ -67,7 +72,7 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
     ok: true,
     provider: provider.name,
     model: provider.model,
-    version: "1.1.0",
+    version: "1.3.0",
   }));
 
   app.post("/api/chat", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -120,11 +125,32 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
     const startedAt = Date.now();
     sink.send("session", { sessionId: threadId, threadId, resume: true });
 
+    const approval = { approved: Boolean(body.approved), comment: body.comment };
+    const userId = "local-user";
+
     try {
-      const result = await graph.invoke(
-        new Command({ resume: { approved: Boolean(body.approved), comment: body.comment } }),
-        { configurable: { thread_id: threadId } },
-      );
+      const result = await graph.invoke(new Command({ resume: approval }), {
+        configurable: { thread_id: threadId },
+      });
+
+      // 决策层：不管通过还是驳回，这一次「怎么定的、前提是什么」都要留痕
+      const record = buildDecision({
+        sessionId: threadId,
+        requirement: result.requirement,
+        plan: result.plan,
+        risks: result.risks,
+        approval,
+        revision: result.revision,
+      });
+      await store.appendDecision(userId, record);
+      sink.send("decision", {
+        id: record.id,
+        outcome: record.outcome,
+        solution: record.solution,
+        assumptions: record.assumptions,
+        // 写入门槛：驳回的方案只当审计，不进知识层
+        knowledge: qualifiesAsKnowledge(record),
+      });
 
       if (result.decision === null) {
         sink.send("gate", {
@@ -156,11 +182,33 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
     const { sessionId } = req.params as MemoryParams;
     const userId = "local-user";
     const snapshot = await store.read(userId, sessionId);
+    const activeFacts = snapshot.facts.filter((f) => isFactActive(f));
+    const allDecisions = await store.readDecisions(userId, 20);
+    // 决策层按任务看：面板只展示本会话的决策，别的会话的留在知识层复用
+    const decisions = allDecisions.filter((d) => d.sessionId === sessionId).slice(0, 5);
+    const knowledge = await store.readKnowledge(userId, 5);
+    const last = decisions[0];
     return reply.send({
       sessionId,
+      // 任务状态：当前任务走到哪（task 路由不进摘要，所以目标用最近一条决策兜底）
+      taskState: toTaskState(
+        sessionId,
+        { ...snapshot.summary, goal: snapshot.summary.goal || last?.requirement || "" },
+        last ? "done" : "idle",
+        {
+          progress: last ? ["扫描仓库", "产出方案", "过闸门"] : [],
+          pendingApprovals: 0,
+        },
+      ),
+      // 事件层：原始日志与摘要
       summary: snapshot.summary,
-      facts: snapshot.facts,
       turns: snapshot.turns.length,
+      // 长期记忆：active 事实（含被取代的历史，供审计）
+      facts: activeFacts,
+      factHistory: snapshot.facts.length,
+      // 决策层 / 知识层
+      decisions,
+      knowledge,
     });
   });
 
@@ -198,6 +246,14 @@ async function handleRoute(args: HandleArgs): Promise<void> {
   });
 
   if (decision.label === "task") {
+    // 任务状态：结构化地告诉前端「现在走到哪一步」，而不是塞进摘要
+    sink.send("task-state", {
+      phase: "gating",
+      goal: message.slice(0, 80),
+      progress: ["扫描仓库", "产出方案", "等人工确认"],
+      pendingApprovals: 1,
+    });
+
     const result = await graph.invoke(
       { requirement: message },
       { configurable: { thread_id: snapshot.sessionId } },
@@ -239,11 +295,20 @@ async function runChat(args: ChatArgs): Promise<void> {
 
   const userTurn = newTurn("user", message, estimateTokens(message));
   const summary = updateSummary(snapshot.summary, message, userTurn);
+
+  // 检索：先按这句话推断 tags 做硬过滤，再打分取 top 3；一条 tags 都不中就不硬过滤
+  const tags = inferTags(message);
+  const recalled = await store.retrieveFacts(userId, {
+    tags: tags.length > 0 ? tags : undefined,
+    limit: 3,
+  });
+
   const assembled = assembleMemory({
     system: SYSTEM_PROMPT,
     turns: [...snapshot.turns, userTurn],
     summary,
-    facts: snapshot.facts,
+    facts: recalled,
+    taskState: toTaskState(sessionId, summary, "planning"),
   });
 
   let answer = "";
@@ -278,8 +343,14 @@ async function runChat(args: ChatArgs): Promise<void> {
   const facts = extractFacts(message);
   const written = await store.upsertFacts(userId, facts);
   if (written.length > 0) {
-    sink.send("memory", { written: written.map((f) => ({ key: f.key, value: f.value })) });
+    sink.send("memory", {
+      written: written.map((f) => ({ key: f.key, value: f.value, version: f.version ?? 1, pinned: Boolean(f.pinned) })),
+    });
   }
+
+  // 指标：注入了哪几条、真正被用上几条；用上的回写使用频次，给下一轮打分用
+  const stat = scoreMemoryUsage(assembled.facts, answer);
+  if (stat.hitKeys.length > 0) await store.recordFactUsage(userId, stat.hitKeys);
 
   sink.send("done", {
     usage: {
@@ -289,6 +360,15 @@ async function runChat(args: ChatArgs): Promise<void> {
       level: assembled.level,
       steps: assembled.steps,
       sections: assembled.usage.sections,
+    },
+    memory: {
+      injected: stat.injected,
+      pinned: stat.pinned,
+      hit: stat.hit,
+      wasted: stat.wasted,
+      hitRate: stat.hitRate,
+      wasteRate: stat.wasteRate,
+      tags,
     },
     degraded,
     ms: Date.now() - startedAt,

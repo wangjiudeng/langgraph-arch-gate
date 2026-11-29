@@ -384,6 +384,39 @@ button:disabled {
   font-size: 12.5px;
 }
 
+/* 记忆面板：版本号 / 硬约束 标记 */
+.tag {
+  font-style: normal;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.tag.pin {
+  color: var(--warn);
+  border-color: rgba(224, 163, 60, 0.4);
+}
+
+.block small {
+  display: block;
+  width: 100%;
+}
+
+/* 一行里既有 key 又有长文本：长文本独占第二行，避免被长 key 挤成一列 */
+.block li {
+  flex-wrap: wrap;
+}
+
+.block li span {
+  flex: 1 1 100%;
+  min-width: 0;
+  word-break: break-word;
+  padding-left: 2px;
+}
+
 @media (max-width: 900px) {
   .main {
     grid-template-columns: 1fr;

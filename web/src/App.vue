@@ -57,7 +57,7 @@ onMounted(() => {
       <div class="brand">
         <span class="dot" />
         <strong>架构闸门</strong>
-        <span class="muted">Agent 交付闭环 · v1.1</span>
+        <span class="muted">Agent 交付闭环 · v1.3</span>
       </div>
       <ToolStatus />
     </header>

@@ -27,6 +27,37 @@ export interface FactView {
   key: string;
   value: string;
   confidence: number;
+  version?: number;
+  pinned?: boolean;
+}
+
+/** 任务状态：结构化的一层，和摘要分开展示 */
+export interface TaskStateView {
+  phase: string;
+  goal: string;
+  progress: string[];
+  blockedBy?: string;
+  pendingApprovals: number;
+}
+
+/** 决策层 / 知识层的一条 */
+export interface DecisionView {
+  id?: string;
+  outcome: "approved" | "rejected";
+  solution: string;
+  assumptions: string[];
+  knowledge?: boolean;
+}
+
+/** 记忆指标：命中率 / 无关注入率 */
+export interface MemoryStatView {
+  injected: number;
+  pinned: number;
+  hit: number;
+  wasted: number;
+  hitRate: number;
+  wasteRate: number;
+  tags: string[];
 }
 
 export const state = reactive({
@@ -36,6 +67,9 @@ export const state = reactive({
   gate: null as GateState | null,
   facts: [] as FactView[],
   summary: null as null | { goal: string; decisions: string[]; open: string[]; files: string[] },
+  taskState: null as TaskStateView | null,
+  decisions: [] as DecisionView[],
+  memory: null as MemoryStatView | null,
   usage: null as null | { level: string; ratio: number; total: number; budget: number; steps: string[] },
   connected: false,
   sending: false,
@@ -120,6 +154,32 @@ register("memory", (data) => {
   }
 });
 
+/* v1.3：任务状态与决策层各走各的事件，面板分层渲染 */
+register("task-state", (data) => {
+  state.taskState = {
+    phase: String(data.phase ?? "idle"),
+    goal: String(data.goal ?? ""),
+    progress: Array.isArray(data.progress) ? (data.progress as string[]) : [],
+    blockedBy: typeof data.blockedBy === "string" ? data.blockedBy : undefined,
+    pendingApprovals: Number(data.pendingApprovals ?? 0),
+  };
+});
+
+register("decision", (data) => {
+  const record: DecisionView = {
+    id: typeof data.id === "string" ? data.id : undefined,
+    outcome: data.outcome === "rejected" ? "rejected" : "approved",
+    solution: String(data.solution ?? ""),
+    assumptions: Array.isArray(data.assumptions) ? (data.assumptions as string[]) : [],
+    knowledge: Boolean(data.knowledge),
+  };
+  state.decisions.unshift(record);
+  if (state.taskState) {
+    state.taskState.phase = record.outcome === "approved" ? "done" : "gating";
+    state.taskState.pendingApprovals = record.outcome === "approved" ? 0 : 1;
+  }
+});
+
 register("done", (data) => {
   state.sending = false;
   state.connected = false;
@@ -133,6 +193,20 @@ register("done", (data) => {
       total: Number(usage.total ?? 0),
       budget: Number(usage.budget ?? 0),
       steps: Array.isArray(usage.steps) ? usage.steps : [],
+    };
+  }
+  const memory = data.memory as
+    | { injected?: number; pinned?: number; hit?: number; wasted?: number; hitRate?: number; wasteRate?: number; tags?: string[] }
+    | undefined;
+  if (typeof memory?.injected === "number") {
+    state.memory = {
+      injected: memory.injected,
+      pinned: Number(memory.pinned ?? 0),
+      hit: Number(memory.hit ?? 0),
+      wasted: Number(memory.wasted ?? 0),
+      hitRate: Number(memory.hitRate ?? 0),
+      wasteRate: Number(memory.wasteRate ?? 0),
+      tags: Array.isArray(memory.tags) ? memory.tags : [],
     };
   }
   const m = lastAssistant();
@@ -221,11 +295,15 @@ export async function refreshMemory(): Promise<void> {
     const res = await fetch(`/api/memory/${encodeURIComponent(state.sessionId)}`);
     if (!res.ok) return;
     const body = (await res.json()) as {
-      facts: FactView[];
-      summary: { goal: string; decisions: string[]; open: string[]; files: string[] };
+      facts?: FactView[];
+      summary?: { goal: string; decisions: string[]; open: string[]; files: string[] };
+      taskState?: TaskStateView;
+      decisions?: DecisionView[];
     };
     state.facts = body.facts ?? [];
     state.summary = body.summary ?? null;
+    state.taskState = body.taskState ?? null;
+    state.decisions = body.decisions ?? [];
   } catch {
     // 记忆面板失败不影响聊天
   }

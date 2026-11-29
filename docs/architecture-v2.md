@@ -104,42 +104,62 @@
 
 ## 6. 记忆分层（你要的「不是压成一句话」）
 
-### 6.1 四类记忆
+### 6.1 三层记忆（v1.3 口径修正）
 
-| 类型 | 存什么 | 有效期 | 存储位置 |
+原来的「工作 / 情景 / 语义 / 实体」是学术叫法，面试现场更常听到的是
+**短期上下文 / 任务状态 / 长期记忆**。两者不是真假之争，是口径之争——换算关系如下：
+
+| 回答什么问题 | 生命周期 | 本项目实现 | 对应旧叫法 |
 |---|---|---|---|
-| 工作记忆 working | 最近若干轮原文，**按 token 水位动态收缩**（8 轮只是上限护栏，不是触发条件） | 会话内 | 内存 + 每轮落盘 |
-| 情景记忆 episodic | **结构化摘要**：目标 / 已确认决策 / 未解决问题 / 涉及文件 | 会话内 | `.data/memory/{sessionId}/summary.json` |
-| 语义记忆 semantic | 跨会话的稳定事实与偏好，带 key/置信度/来源 | 长期 | `.data/memory/{userId}/facts.json` |
-| 实体记忆 entity | 项目、仓库、人、设备等实体及其属性（本期可后置） | 长期 | 同 semantic 文件，独立数组 |
+| 这一轮模型要看什么 | 一次调用 | `assembleMemory` 每次现拼，不持久化 | 工作记忆 |
+| 当前任务走到哪、卡在哪 | 整个任务 | `TaskState`（phase / progress / blockedBy / pendingApprovals） | 情景记忆的一半 |
+| 未来任务还能用什么 | 跨任务 | `Fact` + `DecisionRecord` | 语义记忆 + 情景记忆的一半 |
 
-**关键点：摘要不是一句话。** 一句话会把「已确认决策」和「未解决问题」揉丢，下一轮 agent 又会重复犯错。所以摘要固定四个字段，最长各 80 字，就是结构化变量。
+长期记忆再分三层，**写入门槛依次收紧**：
+
+| 子层 | 存什么 | 写入条件 | 落点 |
+|---|---|---|---|
+| 事件层 Event | 原始交互日志，成功失败都记 | 无条件 | `turns` + `EpisodicSummary` |
+| 知识层 Knowledge | 可复用的经验 | **只收通过闸门的方案** | 决策层 `outcome=approved` 的派生，不单独存 |
+| 决策层 Decision | 方案 + 前提约束 + 结论 | 过闸门时写 | `.data/memory/{userId}/decisions.json` |
+
+**关键点：摘要不是一句话。** 一句话会把「已确认决策」和「未解决问题」揉丢，下一轮 agent 又会重复犯错。
+所以摘要固定四个字段，最长各 80 字，就是结构化变量。
+
+**关键点二：写入门槛必须高于读取门槛。** 驳回的方案只留在事件层当审计；
+把它塞进知识层，就是拿失败经验污染检索源。这是最容易在面试里讲反的一条。
 
 ### 6.2 写入流程（每轮结束）
 
 ```
-候选抽取（llm 或规则）→ 归一化（key 命名规范）→ 去重（同 key 覆盖 / 相似度>0.92 跳过）
-→ 置信度门槛（semantic 需 ≥0.7）→ 落盘 → 记来源 traceId
+候选抽取（llm 或规则）→ 归一化（key 命名规范）→ 去重（同 key 版本化 / 相似度>0.8 跳过）
+→ 置信度门槛（≥0.7 才入库）→ 落盘 → 记来源 traceId
 ```
 
-- 显式触发（用户说「记住」）→ 置信度直接置 0.9。
-- 隐式触发（同类信息出现 ≥2 次）→ 才升为 semantic。
-- 冲突处理：新值覆盖旧值，但保留 `previousValue` 与时间，可回滚。
+- 显式触发（用户说「记住」）→ 置信度直接置 0.9；命中「不要/禁止/必须」时标 `pinned`（硬约束）。
+- 隐式触发（「我习惯/我喜欢 …」）→ 0.75，只进偏好，不进知识层。
+- **冲突处理：版本化，不原地覆盖。** 同 key 新值 → 旧记录标 `supersededById`、新记录 `version+1`，
+  历史留痕可回滚；读取时只取 active 记录。
+- **决策层写入**：过闸门时固化 `solution + assumptions(=risks) + outcome`，
+  通过才算知识，驳回只算审计。
 
 ### 6.3 读取与预算（按 token 水位触发，不按轮次）
 
 **核心修正**：压缩的触发条件是 **token 水位**，不是「满 8 轮」。8 轮只是思维上限，防止无限膨胀；真正决定「压不压」的是每一轮实时算出来的 token 数。
 
-拼 prompt 的顺序与配额（总预算 = 模型上下文窗口 × 安全系数 0.8）：
+拼 prompt 的顺序与配额（总预算 = 模型上下文窗口 × 安全系数 **0.7**）：
+
+> 0.7 而不是 0.8：0.8 只算了输入，没给输出留位置。真实模型 `max_tokens` 通常占窗口 20%~30%，
+> 输入吃满 80% 会直接把输出挤掉。这是 v1.3 的修正。
 
 | 段 | 配额 | 说明 |
 |---|---|---|
 | system + 角色约束 | 15% | 固定，不裁剪 |
-| semantic 偏好（命中 Top5） | 15% | 按相关度 + 置信度排序 |
-| episodic 摘要 | 20% | 四字段，超配额先截「未解决问题」 |
+| 长期偏好（top 3 + pinned 全留） | 15% | 先 tags 硬过滤，再按打分排序 |
+| 摘要 | 20% | 四字段，超配额先截「未解决问题」 |
 | 工具结果 / 检索片段 | 20% | **单独占额，不许无限灌** |
 | 最近若干轮原文 | 25% | 从最近往前装，装不下即停 |
-| 预留输出 | 5% | 不许侵吞 |
+| 预留 | 5% | 不许侵吞 |
 
 #### 6.3.1 三重水位（每轮实时判定）
 
@@ -159,10 +179,10 @@
 
 ```
 ① 丢弃工具原始返回，换成结构化摘要（大 JSON 最吃 token，先砍它）
-② 折叠最旧一轮 → 增量并入 episodic 摘要（只改变化字段，不重写全文）
+② 折叠最旧一轮 → 增量并入摘要（只改变化字段，不重写全文）
 ③ 截断摘要细节（先保「已确认决策」「未解决问题」，后砍「涉及文件」长列表）
-④ 降级低置信 semantic 偏好（Top5 → Top2）
-⑤ 当前输入分段：先摘要式回显再展开处理
+④ 降级低置信偏好（只裁非 pinned；pinned 任何水位都不动）
+⑤ 当前输入分段：先摘要式回显再展开处理，截断必须显式标记「已截断」
 ```
 
 **增量摘要**是关键：每次只把最旧的一两轮「并入」现有摘要，不重写。重写会导致摘要漂移（每次措辞不同，几轮后失真），所以摘要要幂等：同一批轮次重复折叠，结果必须一致。
@@ -179,19 +199,46 @@
 
 ### 6.4 遗忘
 
-- semantic：`lastUsedAt` 超过 90 天且 `hitCount < 3` → 归档（不删，挪到 `facts.archive.json`）。
-- working：被折叠进摘要且已过挤压阈值后移出，**移出前必须先确认已被 episodic 吸收**，否则不许丢。
+- 长期偏好：`ttlDays` 到期 → 不再进 prompt，但**不删**，留在文件里可审计。
+- 被取代的版本：标 `supersededById`，不删，供回溯「上次为什么那么定」。
+- 工作记忆：被折叠进摘要且已过挤压阈值后移出，**移出前必须先确认已被摘要吸收**，否则不许丢。
 
-### 6.5 存储接口
+### 6.5 检索：先硬过滤，再打分（不引向量库的替代方案）
+
+```
+① 硬过滤：按 tags（frontend / backend / location / work / constraint）框范围
+② 阈值：confidence ≥ 0.7 才参与
+③ 打分：score = confidence × 时间衰减(30 天半衰) × 使用频率加成
+④ 限量：top_k = 3，硬上限 5
+```
+
+一句话：**相似不等于相关。** 先按元数据把范围框死，再谈相似度，比纯 embedding 检索稳得多。
+本项目不引向量库，用 tags + 关键词实现同一套「先过滤后排序」的逻辑，接口留好，换实现不改上层。
+
+### 6.6 指标：没有这两个数，记忆只是背概念
+
+| 指标 | 定义 | 用途 |
+|---|---|---|
+| memoryHitRate | 注入的偏好里被回答真正用上的比例 | 判断召回准不准 |
+| memoryWasteRate | 注入了但完全没被提的比例 | 判断是否在浪费预算 |
+
+实现口径：取记忆里的英文/数字标识（Vue3、Fastify…）在回答里匹配；纯中文暂不自动判定，
+宁可算「未命中」也不虚报。两个数在 `done` 事件回传，面板直接显示。
+
+### 6.7 存储接口
 
 ```ts
 interface MemoryStore {
-  readWorking(sessionId): Promise<Turn[]>
-  appendWorking(sessionId, turn): Promise<void>
-  readSummary(sessionId): Promise<EpisodicSummary | null>
-  writeSummary(sessionId, s): Promise<void>
+  read(userId, sessionId): Promise<MemorySnapshot>
+  appendTurn(userId, sessionId, turn): Promise<void>
+  writeSummary(userId, sessionId, s): Promise<void>
   readFacts(userId): Promise<Fact[]>
-  upsertFacts(userId, facts): Promise<void>
+  upsertFacts(userId, facts): Promise<Fact[]>          // 版本化，不原地覆盖
+  retrieveFacts(userId, opts): Promise<Fact[]>          // tags 硬过滤 + 打分 + top_k
+  recordFactUsage(userId, keys): Promise<void>
+  appendDecision(userId, d): Promise<void>
+  readDecisions(userId, limit): Promise<DecisionRecord[]>
+  readKnowledge(userId, limit): Promise<DecisionRecord[]>  // approved 派生
 }
 ```
 

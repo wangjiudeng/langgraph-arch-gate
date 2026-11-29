@@ -3,12 +3,15 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
+[![Version](https://img.shields.io/badge/version-1.3.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
 > AI 写代码很快，但「写完不敢信」。真正卡住落地的不是生成能力，而是 **谁来确认、依据是什么、出问题能不能追回来**。这个项目把这三件事工程化。
 
-完整设计说明见 [`docs/architecture.md`](docs/architecture.md)。
+完整设计说明见 [`docs/architecture.md`](docs/architecture.md)；
+v2 架构（记忆分层、路由、SSE 协议）见 [`docs/architecture-v2.md`](docs/architecture-v2.md)；
+记忆 v3 方案（三层 + 水位 + 冲突消解 + 指标）见 [`docs/memory-v3.md`](docs/memory-v3.md)。
 
 ## 它解决什么问题
 
@@ -133,13 +136,41 @@ npm run dev:web      # 5173，/api 自动代理到 3001
 
 ![记忆面板](docs/screenshots/memory-panel.png)
 
+## v1.3：记忆分层重做（对齐面经常见口径）
+
+![记忆三层与指标](docs/screenshots/memory-v3.png)
+
+面试里问「记忆怎么设计」，答「短期存 Redis、长期存 Chroma」基本就废了——那说的是存储介质，
+不是模型视角。这一版按三个**生命周期**重做：
+
+| 层 | 回答什么 | 落点 |
+|---|---|---|
+| 短期上下文 | 这一轮模型要看什么 | `assembleMemory` 每次现拼，不持久化 |
+| 任务状态 | 当前任务走到哪、卡在哪 | `TaskState`，结构化，不与摘要混写 |
+| 长期记忆 | 未来任务还能用什么 | 事件层 `turns/summary`、知识层、决策层 `decisions.json` |
+
+四条硬规则：
+
+- **写入门槛高于读取门槛**：只有通过闸门的方案进知识层，驳回的只留事件层当审计。
+- **冲突不原地覆盖**：同 key 新值版本化（`version+1`，旧记录 `supersededById`），可回溯可回滚。
+- **先硬过滤再打分**：`tags` 框范围 → 置信度阈值 → 时间衰减 + 使用频率 → `top_k=3`。不引向量库。
+- **关键约束不裁**：标 `pinned` 的硬约束（「禁止重启核心数据库」）任何水位都不动。
+
+另外把 `safety` 从 0.8 调到 0.7：0.8 只算了输入，没给输出留位置，真实模型输出会被挤掉。
+
+给两条指标，避免「记忆」只是背概念：`memoryHitRate`（注入了但没用上的比例反过来看召回准不准）
+和 `memoryWasteRate`（白白占预算的比例），随 `done` 事件回传前端，面板直接显示。
+
+> 为什么不用向量库：静态规约写 Markdown 按路径读，比切碎片塞向量库再语义检索准；
+> 动态记忆才需要检索层。本项目把检索层做成接口 + 文件实现，换 Chroma/PG 只替换实现，不改上层。
+
 ## 快速开始
 
 ```bash
 npm ci
 npm run demo      # 两个场景：评审通过 / 驳回后重写再通过
 npm run verify    # 7 条断言验收
-npm test          # 5 个单元测试
+npm test          # 26 个单元测试
 npm run typecheck # strict 类型检查
 ```
 
@@ -168,13 +199,15 @@ src/
 ├── domain/    # types.ts / state.ts
 ├── infra/     # repo-scanner.ts / plan-writer.ts / checkpointer.ts
 ├── graph/     # nodes/*.ts, edges.ts, builder.ts
-├── cli/       # demo.ts / verify.ts
-└── index.ts
+├── llm/       # Mock / OpenAI 兼容双 Provider
+├── routing/   # 三层路由：规则短路 → 小模型分类 → 阈值兜底
+├── memory/    # types / store / assemble / extract / decision / score / tokens
+└── cli/       # demo.ts / verify.ts / eval-router.ts
 server/        # Fastify + SSE 端点
 web/           # Vite + Vue3 前端
 eval/          # 路由评估集（20 条）
-tests/         # 四组测试：graph / routing / memory / server
-docs/          # architecture.md（设计说明）
+tests/         # 五组测试：graph / routing / memory / memory-v3 / server（26 条）
+docs/          # architecture.md / architecture-v2.md / memory-v3.md
 ```
 
 ## 设计边界（已知，不藏）
@@ -182,12 +215,16 @@ docs/          # architecture.md（设计说明）
 - `MemorySaver` 仅进程内有效，进程退出即丢；跨进程需换 `SqliteSaver` / `PostgresSaver`
 - `architect` 未接 LLM，方案为规则模板（这是为了让流程可被任何人复现）
 - 无并发控制：同一 thread 并发 resume 会互相覆盖，生产需按 thread 加锁或队列串行化
+- 不引向量库 / Redis / 外部 embedding：检索走 tags 硬过滤 + 打分，接口留好，换实现不改上层
+- 记忆命中率是「英文/数字标识匹配」的粗口径，纯中文偏好暂不自动判定（不虚报命中）
+- SSE 断线只有心跳保活 + 手动重发，**事件级回放（`Last-Event-ID`）与快照接口未实现**
 
 ## Roadmap
 
 - [ ] 接入 `SqliteSaver`，提供跨进程续跑示例
-- [ ] `architect` 接 LLM + 仓库上下文检索
-- [ ] 闸门 payload 输出为前端审批卡（AG-UI 事件）
+- [ ] `architect` 接真模型 + 仓库上下文检索（有 Key 即可，代码已就绪）
+- [ ] 事件级断线续传：`GET /api/runs/:runId` 快照 + `GET /api/runs/:runId/events?after=seq` 回放
+- [ ] 记忆命中率升级为 LLM 打标（覆盖纯中文偏好）
 - [ ] 增加 eval 节点：评审结论 vs 最终 diff，量化返工率
 
 ## License
