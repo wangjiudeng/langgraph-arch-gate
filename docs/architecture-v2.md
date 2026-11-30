@@ -299,7 +299,8 @@ interface LlmProvider {
 
 - `MockProvider`：规则生成，默认启用，保证 `git clone` 后无 key 可跑全链路。
 - `OpenAICompatProvider`：`LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`，走 `/v1/chat/completions`，兼容 DeepSeek、豆包、智谱等。
-- 选择逻辑：**界面设置 > 环境变量 > Mock**。设置页保存即热切换（`PUT /api/settings` 后用新配置重建 provider），不用重启进程；调用失败（超时/429/5xx）→ 单次降级 Mock 并在事件里标 `degraded: true`，不向用户报错。
+- 选择逻辑：**界面设置 > 环境变量 > Mock**。设置页保存即热切换（`PUT /api/settings` 后用新配置重建 provider），不用重启进程。
+- 调用失败不再"一次就降级 Mock"，而是走韧性链（v1.9，见 §7.2）：**超时兜底 → 指数退避重试 → 切备模 → Mock 兜底**，每一跳都记账，事件里标 `degraded`。
 - key 只落本机 `.data/settings.json`，`GET /api/settings` 只回 `sk-****1234` 打码值；前端不回传明文，传空字符串表示"保持不变"。
 - 没有 key 时 `/api/settings/test` 明确返回「当前是 Mock，没真调模型」，不假装连通。
 
@@ -318,6 +319,50 @@ query → BM25（中文 2-gram + 英文词）              ┘
 - 完整取舍见 [`rag-and-kg.md`](rag-and-kg.md)（存几份、七段链路、优缺点、什么时候上 KG/GraphRAG）。
 
 **这是 v2 最重要的工程约束：没有 API Key 也能演示，有 Key 才是产线形态。**
+
+---
+
+### 7.2 可观测与韧性（v1.9）
+
+**为什么单列一节**：面试里「你项目里大模型调用失败率多少」是分水岭——答得出说明真跑过，答不出等于自认 demo。
+
+```
+业务调用
+   └─ ResilientProvider（src/llm/resilient.ts）
+        ├─ 单次超时 attemptTimeoutMs（默认 60s，压测时压到 800ms）
+        ├─ 失败归因 classifyFailure → 四类之一
+        ├─ 可重试 → 指数退避 base*2^n ± 30% 抖动，最多 maxAttempts 次
+        ├─ 仍失败 → 切 fallbacks（备模 → Mock，末级保证有输出）
+        └─ 每次尝试都 metrics.record()（含 trace_id）
+```
+
+**四类归因（`src/llm/failure.ts`）与处置**
+
+| 类 | 判定 | 可重试 | 处置 |
+|---|---|---|---|
+| `timeout_rate_limit` | AbortError/TimeoutError、429、529 | 是 | 退避重试，再切备模 |
+| `format_tool` | 非法 JSON、工具名/入参白名单外 | 是（一次） | 重采样，仍错换模型 |
+| `step_loop` | 步数上限、同工具同参重复、工具不存在 | 否 | 收敛交人，由 `onReactStop` 记账 |
+| `protocol` | 5xx、连接被断、响应体为空 | 5xx 是，4xx 否 | 切备模 |
+
+**两个成功率，必须分开报**
+
+- 调用级 `successRate`：分母是**上游尝试次数**，衡量上游稳不稳；
+- 请求级 `request.rate`：分母是**用户请求数**，衡量用户有没有被坑；降级成功算成功，但 `degraded` 单独计数。
+- 只报一个都会被追问穿帮：只报调用级显得体验差，只报请求级像在美化。
+
+**流式约束**：首字前允许重试与换模；**首字后只熔断不重试**——已吐给用户的字收不回，重试会重复输出。
+前端保留已收到的部分并提示"回答可能不完整"。
+
+**trace_id**：`src/obs/context.ts` 用 `AsyncLocalStorage`，`/api/chat` 入口生成，贯穿路由/调研/方案/闸门/落盘；
+`SSE error` 带 `failureClass`、`retryable`、`traceId`，`done` 带 `traceId` 与 `callStats`。
+
+**实测（本地故障注入，`npm run pressure`，300 轮，注入 13%）**：上游尝试 342 次、调用级成功率 87.7%、
+请求级 100%、降级 0.3%、失败构成 超时限流 83.3%/格式 14.3%/协议 2.4%、整体 P50 152ms / P95 383ms、
+首字 P50 178ms / P95 454ms。**边界：注入器是模拟上游，不是厂商 SLA；真实分布要上线采一周。**
+
+**刻意没做**：指标不落 Prometheus（进程内存账本，重启清零）；没有熔断后的快速失败窗口（重试会把长尾拖长）；
+不做并发限制（同一 thread 并发 resume 会互相覆盖，需上层加锁）。
 
 ---
 
@@ -340,7 +385,9 @@ query → BM25（中文 2-gram + 英文词）              ┘
 | GET | `/api/agent/write` | 待批写申请 | `sessionId` |
 | POST | `/api/agent/write` | 放行/驳回 | `sessionId`、`id`、`approve`、`comment`；放行后落盘并重封该页 |
 | GET | `/api/rag/structure` | 结构先行 | `{ docs, nav, pages, stale }`：页面清单 + 大纲 + 封存状态（导航页不参与打分） |
-| GET | `/api/health` | 健康检查 | 返回 provider、版本 |
+| GET | `/api/metrics` | 调用账本 | 调用级/请求级成功率、四类占比、P50·P95、首字延迟、额度、最近 50 条 |
+| POST | `/api/metrics/reset` | 清零账本 | 压测与演示前重置 |
+| GET | `/api/health` | 健康检查 | 返回 provider、版本、当前成功率 |
 
 ### SSE 事件协议
 
@@ -352,8 +399,8 @@ query → BM25（中文 2-gram + 英文词）              ┘
 | `gate` | `{threadId, plan, items[]}` | 渲染审批卡，等用户点 |
 | `memory` | `{written: Fact[]}` | 记忆面板闪一下新增 |
 | `rag` | `{doc, heading, score, injected}` | 只在真命中时出现，面板显示出处 |
-| `done` | `{usage, memory, rag, ms}` | 收尾、解锁输入；带水位与两个指标 |
-| `error` | `{code, message, degraded?}` | 提示并允许重试 |
+| `done` | `{usage, memory, rag, ms, traceId, callStats, successRate}` | 收尾、解锁输入；带水位、本轮调用分类账与成功率 |
+| `error` | `{code, failureClass, retryable, traceId, message}` | 按归因给提示：可重试的说"稍后重试"，不可重试的说"已切换备用" |
 
 心跳：每 20s 一条注释行 `: ping`。响应头必须 `Cache-Control: no-cache`、`X-Accel-Buffering: no`。
 

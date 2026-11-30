@@ -2,6 +2,32 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范。
 
+## [1.9.0] - 2026-11-30
+
+从"没统计过"到"能报数、能归因、能降级"：模型调用加可观测与韧性。
+
+### Added
+
+- `src/obs/metrics.ts`：失败分类看板（调用级成功率 / 请求级成功率 / 四类占比 / P50·P95 / 首字延迟 / 额度 / 按 provider 统计 / 最近 50 条明细）
+- `src/llm/failure.ts`：四类归因——`timeout_rate_limit` / `format_tool` / `step_loop` / `protocol`，带错误码与是否可重试
+- `src/llm/resilient.ts`：`ResilientProvider` 包装（单次超时 → 指数退避重试 ±30% 抖动 → 备模降级 → Mock 兜底）
+- `src/obs/context.ts`：`trace_id` 用 AsyncLocalStorage 贯穿，并发不串
+- `GET /api/metrics`、`POST /api/metrics/reset`
+- SSE `error` 事件带 `failureClass` / `retryable` / `traceId`；`done` 事件带 `traceId` 与 `callStats`
+- `scripts/pressure.mts` + `npm run pressure`：本地故障注入压测，输出分类看板
+- `tests/obs.test.ts` 7 条：归因、退避重试、备模降级、全链失败、流式首字后不重试、账本 P95、请求级口径
+
+### Changed
+
+- 所有 provider 一律套 `withResilience`：设置页热切换后重建的实例同样有超时与降级
+- `buildGraph` 新增 `onReactStop`：ReAct 刹车（步数上限 / 重复动作 / 工具不存在）记入 `step_loop`
+- 失败率口径拆成两级：调用级（分母=尝试次数）与请求级（分母=用户请求数），降级成功计请求成功但标 `degraded`
+
+### Fixed
+
+- 503 曾归到"限流"，处置会等退避窗口；改为协议异常（可直接切备模），限流只留 429 / 529
+- 分类器整体失败不再重复记一笔汇总，避免调用级分母被放大
+
 ## [1.8.0] - 2026-11-29
 
 Agent 获得写权限，按风险分三档：读直接跑、草稿自动写、改现有页必须人放行。

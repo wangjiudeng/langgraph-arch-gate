@@ -3,7 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.8.0-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.9.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
@@ -345,13 +345,41 @@ Agent 发现问题 → write_doc 生成申请（diff: 旧 300 字 / 新 300 字�
 **为什么改现有页必须放行**：wiki 是"人和 Agent 共用的事实源"，Agent 自作主张改结论，比查不到更糟——
 下一轮它和其它 Agent 都会读到错的。所以规则是：**能自己记笔记，不能自己改结论。**
 
+## v1.9：失败率不是数字题，是闭环题
+
+v1.8 之前，被问「你项目里大模型调用失败率多少」只能答"没统计过"——等于承认没上线过。
+这版把**分类 → 重试 → 降级 → 追踪 → 记账**做成一条真的链，每个环节都有代码和测试。
+
+| 层 | 做什么 | 代码 |
+|---|---|---|
+| 归因 | 失败压成四类：超时与限流 / 格式与工具错 / 超步死循环 / 协议异常 | `src/llm/failure.ts` |
+| 韧性 | 单次超时兜底 → 指数退避重试（±30% 抖动）→ 切备模 → Mock 兜底 | `src/llm/resilient.ts` |
+| 追踪 | 一个请求一个 `trace_id`，AsyncLocalStorage 贯穿，不用全局变量 | `src/obs/context.ts` |
+| 记账 | 调用级失败率 / 请求级成功率 / 分类占比 / P50–P95 / 首字延迟 / 额度 | `src/obs/metrics.ts` |
+| 出口 | `GET /api/metrics` 拉全量账本；SSE `error` 事件带 `failureClass` | `server/app.ts` |
+| 验证 | 本地故障注入压测 + 7 条兜底断言 | `scripts/pressure.mts`、`tests/obs.test.ts` |
+
+三个取舍，面试会被追问的那三句：
+
+- **两个成功率，别只报一个**：调用级（分母=尝试次数）衡量上游稳不稳；请求级（分母=用户请求数）衡量用户有没有被坑。
+  降级成功算请求成功，但会记 `degraded`——**降级不能美化成功率**；
+- **流式首字后不重试**：已经吐给用户的字收不回，重试会把回答吐两遍。所以是「首字前重试，首字后熔断」；
+- **不是所有接口都值得全量追踪**：闲聊按比例采样，核心链路才全量落库 + 多级止损。
+
+本地故障注入实测（300 轮，注入 13% 上游抖动）：上游尝试 342 次，调用级成功率 **87.7%**，
+请求级 **100%**，降级仅 1 次（0.3%），失败构成 超时限流 83.3% / 格式错 14.3% / 协议 2.4%，
+整体 P50 152ms / P95 383ms，首字 P50 178ms / P95 454ms，额度 prompt 12.3 万 / completion 2.4 万 token。
+
+**这不是厂商 SLA**：上游是按概率抛错的模拟器，只能证明降级链有效。真上线第一步是拿真实 Key 跑一周看真实错误码分布。
+
 ## 快速开始
 
 ```bash
 npm ci
 npm run demo      # 两个场景：评审通过 / 驳回后重写再通过
 npm run verify    # 7 条断言验收
-npm test          # 59 个单元测试
+npm test          # 66 个单元测试
+npm run pressure  # 故障注入压测（300 轮，输出分类看板）
 npm run typecheck # strict 类型检查
 ```
 
@@ -385,19 +413,21 @@ src/
 ├── rag/       # chunk（切块）/ bm25 / index（精确+BM25→RRF→页面聚合→跨页取节）/ route（意图分流）/ wiki（封存与 stale）
 ├── routing/   # 三层路由：规则短路 → 小模型分类 → 阈值兜底
 ├── tools/     # 五个只读工具 + 两个写工具（append_note 草稿 / write_doc 需放行）+ 路径沙箱
+├── obs/       # metrics（四类看板 + P50/P95 + 额度）/ context（trace_id）
 ├── memory/    # types / store / assemble / extract / decision / score / tokens
-└── cli/       # demo.ts / verify.ts / eval-router.ts
+└── llm/       # provider 工厂 / mock / openai 兼容 / failure（四类归因）/ resilient（超时·退避·降级）
+    cli/       # demo.ts / verify.ts / eval-router.ts
 server/        # Fastify + SSE 端点
 web/           # Vite + Vue3 前端
 eval/          # 路由评估集（20 条）
-tests/         # 十组测试：graph / routing / memory / memory-v3 / server / rag / settings / wiki / react / write（59 条）
+tests/         # 十一组测试：graph / routing / memory / memory-v3 / server / rag / settings / wiki / react / write / obs（66 条）
 docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2.md / memory-v3.md / rag-and-kg.md
 ```
 
 ## 设计边界（已知，不藏）
 
 - `MemorySaver` 仅进程内有效，进程退出即丢；跨进程需换 `SqliteSaver` / `PostgresSaver`
-- `architect` 未接 LLM，方案为规则模板（这是为了让流程可被任何人复现）
+- `architect` 有 Key 时用真模型出方案，无 Key 回落规则模板（保证 clone 下来能跑）
 - 知识层是手写页面 + 人工封存，没有页面编译（自动把新文档整理成一页 wiki）
 - 写权限分三档：读直接跑、草稿页自动写、改现有页必须人放行；仍没有执行命令类工具
 - 写申请队列在内存里，服务重启即丢（要持久化就落 `.data/agent/pending/`，没做）
@@ -407,16 +437,20 @@ docs/          # index.md（wiki 目录页）/ architecture.md / architecture-v2
 - 记忆命中率是「英文/数字标识匹配」的粗口径，纯中文偏好暂不自动判定（不虚报命中）
 - SSE 断线只有心跳保活 + 手动重发，**事件级回放（`Last-Event-ID`）与快照接口未实现**
 - RAG 只有 BM25 + 精确通道，**没有向量通道**；重排是启发式打分，不是 cross-encoder
-- `architect` 节点仍用规则模板，设置页里的真模型目前只作用于「路由分类」和「chat 回答」两条路径
+- 指标账本在进程内存：重启清零、单实例有效；多实例需推 Prometheus，没做
+- 失败率数字来自本地故障注入（`scripts/pressure.mts`），**不是真实厂商压测**；真实错误码分布需上线后采一周
+- 重试是同步退避，最坏情况把单请求拖长（2 次尝试 × 超时），没有做熔断后的快速失败窗口
 
 ## Roadmap
 
 - [ ] 接入 `SqliteSaver`，提供跨进程续跑示例
-- [ ] `architect` 接真模型 + 仓库上下文检索（有 Key 即可，代码已就绪）
+- [x] `architect` 接真模型（v1.8，有 Key 即生效）
 - [ ] 向量通道 `VectorChannel`：接一个 OpenAI 兼容 embedding 端点，RRF 融合逻辑已留位
 - [ ] RAG 评估集：20~50 条「问题 → 应命中片段」，先量命中率再加组件
 - [ ] 事件级断线续传：`GET /api/runs/:runId` 快照 + `GET /api/runs/:runId/events?after=seq` 回放
 - [ ] 记忆命中率升级为 LLM 打标（覆盖纯中文偏好）
+- [ ] 指标推 Prometheus + 多实例聚合（现在是进程内账本）
+- [ ] 真实 Key 的一周长稳压测，采真实错误码分布
 - [ ] 增加 eval 节点：评审结论 vs 最终 diff，量化返工率
 
 ## License

@@ -1,6 +1,6 @@
 {
   "name": "langgraph-arch-gate",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -14,7 +14,8 @@
     "dev:web": "vite",
     "build:web": "vite build",
     "preview:web": "vite preview --port 4173",
-    "wiki:seal": "tsx scripts/wiki-seal.mts"
+    "wiki:seal": "tsx scripts/wiki-seal.mts",
+    "pressure": "tsx scripts/pressure.mts"
   },
   "dependencies": {
     "@langchain/langgraph": "^0.2.0",

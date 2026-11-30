@@ -11,7 +11,7 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { join } from "node:path";
 import { buildGraph, Command } from "../src/index";
-import { MockProvider, resolveProvider, type LlmProvider } from "../src/llm/index";
+import { MockProvider, resolveProvider, withResilience, classifyFailure, type LlmProvider } from "../src/llm/index";
 import { routeMessage, type RouteDecision } from "../src/routing/router";
 import { FileMemoryStore, type MemoryStore, type FactPatch } from "../src/memory/store";
 import { assembleMemory } from "../src/memory/assemble";
@@ -25,6 +25,8 @@ import { RagIndex, RELEVANT_COVERAGE } from "../src/rag/index";
 import { classifyRagMode, type RagMode } from "../src/rag/route";
 import { MANIFEST_NAME, readManifest, resealDoc } from "../src/rag/wiki";
 import { applyWrite, type WriteRequest } from "../src/tools/write";
+import { metrics } from "../src/obs/metrics";
+import { currentTraceId, newTraceId, runWithTrace } from "../src/obs/context";
 
 /** Agent 写申请（等人放行的队列）：内存即可，重启丢是已知边界 */
 const PENDING_WRITES = new Map<string, WriteRequest[]>();
@@ -78,6 +80,16 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   const graph = buildGraph({
     // 传 getter：设置页热切换模型后，architect 立刻用新的那个
     provider: () => provider,
+    // 刹车就是"Agent 自己打转"这一类失败：到步数上限、重复动作、给不存在的工具
+    onReactStop: (info) =>
+      metrics.record({
+        kind: "agent_stop",
+        ok: false,
+        failure: "step_loop",
+        latencyMs: 0,
+        traceId: currentTraceId(),
+        provider: info.reason,
+      }),
     searchDocs: (q, topK) =>
       rag.size === 0 ? [] : rag.search(q, { topK }).map((h) => ({ doc: h.doc, heading: h.heading, text: h.text, score: h.score })),
   });
@@ -85,13 +97,16 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
   const ragDir = deps.ragDir ?? join(process.cwd(), "docs");
 
   // 测试注入了 provider 就锁定它；否则每次配置变更后重建
-  let provider: LlmProvider = deps.provider ?? new MockProvider({ chunkDelayMs: 0 });
+  // 一律套上韧性包装：超时 → 退避重试 → 备模降级 → 记账。名字沿用底层，健康检查不变
+  let provider: LlmProvider = withResilience(deps.provider ?? new MockProvider({ chunkDelayMs: 0 }), {
+    traceId: currentTraceId,
+  });
   let providerReady = Boolean(deps.provider);
 
   async function getProvider(): Promise<LlmProvider> {
     if (providerReady) return provider;
     const settings = await settingsStore.read();
-    provider = resolveProvider(settings.llm);
+    provider = withResilience(resolveProvider(settings.llm), { traceId: currentTraceId });
     providerReady = true;
     return provider;
   }
@@ -118,7 +133,15 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
 
   app.get("/api/health", async () => {
     const p = await getProvider();
-    return { ok: true, provider: p.name, model: p.model, version: "1.8.0" };
+    const snap = metrics.snapshot();
+    return { ok: true, provider: p.name, model: p.model, version: "1.9.0", successRate: snap.successRate };
+  });
+
+  app.get("/api/metrics", async () => metrics.snapshot());
+
+  app.post("/api/metrics/reset", async () => {
+    metrics.reset();
+    return { ok: true };
   });
 
   app.post("/api/chat", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -133,30 +156,41 @@ export function buildServer(deps: ServerDeps = {}): FastifyInstance {
 
     const sink = startSse(reply);
     const startedAt = Date.now();
-    const traceId = `${sessionId}-${Date.now().toString(36)}`;
+    const traceId = newTraceId("chat");
     sink.send("session", { sessionId, userId, threadId: sessionId, traceId });
 
     try {
-      const p = await getProvider();
-      const snapshot = await store.read(userId, sessionId);
-      const decision = await routeMessage(message, p);
+      await runWithTrace({ traceId, sessionId }, async () => {
+        const p = await getProvider();
+        const snapshot = await store.read(userId, sessionId);
+        const decision = await routeMessage(message, p);
 
-      await handleRoute({
-        decision,
-        message,
-        snapshot,
-        sink,
-        store,
-        provider: p,
-        graph,
-        rag,
-        ensureRag,
-        startedAt,
+        await handleRoute({
+          decision,
+          message,
+          snapshot,
+          sink,
+          store,
+          provider: p,
+          graph,
+          rag,
+          ensureRag,
+          startedAt,
+          traceId,
+        });
       });
+      // 用户视角：这条请求最终有没有答案（降级成功也算成功）
+      metrics.recordRequest(true);
     } catch (err) {
+      metrics.recordRequest(false);
+      // 失败要能定位：带上链路号和归因分类，否则线上只能靠猜
+      const info = classifyFailure(err);
       sink.send("error", {
-        code: "INTERNAL",
-        message: err instanceof Error ? err.message : "未知错误",
+        code: info.code,
+        failureClass: info.class,
+        retryable: info.retryable,
+        traceId,
+        message: info.message.slice(0, 200),
       });
       sink.close();
     }
@@ -481,12 +515,13 @@ interface HandleArgs {
   rag: RagIndex;
   ensureRag: () => Promise<void>;
   startedAt: number;
+  traceId: string;
 }
 
 /* 检索注入门槛改在 rag 层判定：coverage >= RELEVANT_COVERAGE 或强标识符命中一半 */
 
 async function handleRoute(args: HandleArgs): Promise<void> {
-  const { decision, message, snapshot, sink, store, provider, graph, rag, ensureRag, startedAt } = args;
+  const { decision, message, snapshot, sink, store, provider, graph, rag, ensureRag, startedAt, traceId } = args;
   sink.send("route", {
     label: decision.label,
     confidence: Number(decision.confidence.toFixed(2)),
@@ -555,13 +590,17 @@ async function handleRoute(args: HandleArgs): Promise<void> {
       revision: result.revision,
       plan: result.plan,
       ms: Date.now() - startedAt,
+      traceId,
       react: { steps: result.investigation.length, summary: result.reactSummary },
+      // 本次链路的成败账：面试演示时直接读这块，不用另外跑脚本
+      callStats: metrics.snapshot().byClass,
+      successRate: metrics.snapshot().successRate,
     });
     sink.close();
     return;
   }
 
-  await runChat({ message, snapshot, sink, store, provider, rag, ensureRag, startedAt });
+  await runChat({ message, snapshot, sink, store, provider, rag, ensureRag, startedAt, traceId });
 }
 
 interface ChatArgs {
@@ -573,6 +612,7 @@ interface ChatArgs {
   rag: RagIndex;
   ensureRag: () => Promise<void>;
   startedAt: number;
+  traceId: string;
 }
 
 async function runChat(args: ChatArgs): Promise<void> {
@@ -689,6 +729,9 @@ async function runChat(args: ChatArgs): Promise<void> {
   if (stat.hitKeys.length > 0) await store.recordFactUsage(userId, stat.hitKeys);
 
   sink.send("done", {
+    traceId: args.traceId,
+    callStats: metrics.snapshot().byClass,
+    successRate: metrics.snapshot().successRate,
     usage: {
       total: assembled.usage.total,
       promptTokens: assembled.usage.total,

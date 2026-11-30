@@ -13,6 +13,7 @@ import { routeAfterGate } from "./edges";
 import { createCheckpointer, type CheckpointerKind } from "../infra/checkpointer";
 import { buildInvestigate } from "./react/subgraph";
 import { RuleDecider, type Decider } from "./react/decider";
+import type { StopInfo } from "./react/subgraph";
 import { createTools, type Tool, type ToolContext } from "../tools";
 
 
@@ -28,6 +29,8 @@ export interface BuildOptions {
   searchDocs?: ToolContext["searchDocs"];
   /** 真模型：有它 architect 才"自己写方案"，否则走规则模板 */
   provider?: ProviderSource;
+  /** 刹车触发回调：指标层用它记「超步死循环」这一类失败 */
+  onReactStop?: (info: StopInfo) => void;
 }
 
 export function buildGraph(options: BuildOptions = {}) {
@@ -36,6 +39,7 @@ export function buildGraph(options: BuildOptions = {}) {
     tools: options.tools ?? createTools({ searchDocs: options.searchDocs }),
     decider: options.decider ?? new RuleDecider(),
     maxSteps: options.maxReactSteps ?? 6,
+    onStop: options.onReactStop,
   });
 
   const graph = new StateGraph(ArchState)

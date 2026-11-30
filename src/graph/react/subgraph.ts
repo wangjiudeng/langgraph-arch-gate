@@ -16,10 +16,20 @@ import { ArchState, type State } from "../../domain/state";
 import type { Tool, ToolResult } from "../../tools";
 import type { Decider, ReactStep } from "./decider";
 
+export type StopReason = "max_steps" | "repeat" | "invalid_tool";
+
+export interface StopInfo {
+  reason: StopReason;
+  step: number;
+  detail: string;
+}
+
 export interface InvestigateOptions {
   tools: Tool[];
   decider: Decider;
   maxSteps?: number;
+  /** 刹车触发时回调：给指标层记 step_loop，不改图的返回值 */
+  onStop?: (info: StopInfo) => void;
 }
 
 const OUT_CAP = 700;
@@ -62,6 +72,7 @@ export function buildInvestigate(options: InvestigateOptions) {
 
     // 刹车 1：步数上限
     if (state.investigation.length >= maxSteps) {
+      options.onStop?.({ reason: "max_steps", step: state.investigation.length, detail: `到 ${maxSteps} 步上限` });
       return {
         pending: { kind: "done" as const, summary: `到 ${maxSteps} 步上限，按已有观察收口` },
         reactDone: true,
@@ -79,6 +90,11 @@ export function buildInvestigate(options: InvestigateOptions) {
     const repeated = state.investigation.some((s) => s.tool === d.tool && s.input === d.input);
     if (repeated || !byName.has(d.tool)) {
       const why = repeated ? `重复调用 ${d.tool}(${d.input})，判定打转` : `工具 ${d.tool} 不存在`;
+      options.onStop?.({
+        reason: repeated ? "repeat" : "invalid_tool",
+        step: state.investigation.length + 1,
+        detail: why,
+      });
       return {
         pending: { kind: "done" as const, summary: `${why}，收敛` },
         reactDone: true,

@@ -3,6 +3,7 @@
  */
 import { MockProvider } from "./mock";
 import { OpenAICompatProvider } from "./openai";
+import { ResilientProvider } from "./resilient";
 import type { LlmProvider } from "./types";
 
 export interface ProviderEnv {
@@ -43,6 +44,25 @@ export function resolveProvider(
   });
 }
 
+/**
+ * 给任意 provider 套上「超时 + 退避重试 + 备模降级」，
+ * 末级固定放 MockProvider：降级到底也要有输出，不许把用户晾在空响应上。
+ */
+export function withResilience(
+  primary: LlmProvider,
+  opts: { traceId?: () => string | undefined; maxAttempts?: number; attemptTimeoutMs?: number } = {},
+): ResilientProvider {
+  return new ResilientProvider({
+    primary,
+    fallbacks: primary.name === "mock" ? [] : [new MockProvider({ chunkDelayMs: 0 })],
+    maxAttempts: opts.maxAttempts,
+    attemptTimeoutMs: opts.attemptTimeoutMs,
+    traceId: opts.traceId,
+  });
+}
+
 export { MockProvider } from "./mock";
 export { OpenAICompatProvider } from "./openai";
+export { ResilientProvider } from "./resilient";
+export { classifyFailure } from "./failure";
 export type { LlmProvider, LlmMessage, Usage, ClassifyResult, ChatOptions } from "./types";
