@@ -4,6 +4,7 @@
  */
 import type { ArchModel, Layer } from "../arch/model";
 import type { ArchRule, ArchViolation, RuleSeverity } from "../domain/contracts";
+import type { ArchConfig } from "./config";
 
 export type Severity = RuleSeverity;
 
@@ -70,6 +71,8 @@ export interface CheckInput {
   changedFiles?: string[];
   /** 改动前的外部包基线（给 R4 用）；不传则跳过 */
   baselineExternals?: string[];
+  /** 外部仓库的分层配置；不传则用本项目内置层表 */
+  config?: ArchConfig;
 }
 
 const PROTECTED = [
@@ -133,18 +136,30 @@ function findCycles(model: ArchModel, limit = 5): string[][] {
 }
 
 export function checkArchitecture(input: CheckInput): Violation[] {
-  const { model } = input;
+  const { model, config } = input;
   const out: Violation[] = [];
   const layerOfPath = new Map(model.files.map((f) => [f.path, f.layer]));
+
+  // 有外部配置时，层名就取顶层目录名；配置里没出现的目录返回 null（不参与分层判定）
+  const configuredLayer = (path: string): string | null | undefined => {
+    if (!config) return undefined;
+    const seg = path.split("/")[0];
+    return Object.prototype.hasOwnProperty.call(config.layers, seg) ? seg : null;
+  };
+  const allowedFor = (layer: string): string[] | undefined =>
+    config ? config.layers[layer] : ALLOWED[layer as Layer];
 
   // R1：分层单向
   for (const e of model.edges) {
     if (e.external) continue;
-    const from = layerOfPath.get(e.from);
-    const to = layerOfPath.get(e.to);
+    const cf = configuredLayer(e.from);
+    const ct = configuredLayer(e.to);
+    if (cf === null || ct === null) continue;
+    const from = cf ?? layerOfPath.get(e.from);
+    const to = ct ?? layerOfPath.get(e.to);
     if (!from || !to) continue;
     if (from === to) continue;
-    if (ALLOWED[from]?.includes(to)) continue;
+    if (allowedFor(from)?.includes(to)) continue;
     const r = ruleOf("R1-layer-direction");
     out.push({
       ruleId: r.id,
@@ -171,7 +186,10 @@ export function checkArchitecture(input: CheckInput): Violation[] {
   if (input.changedFiles?.length) {
     for (const f of input.changedFiles) {
       const norm = f.replace(/^\.\//, "").split("\\").join("/");
-      if (!PROTECTED.some((re) => re.test(norm))) continue;
+      const patterns = input.config?.protectedPaths
+        ? input.config.protectedPaths.map((p) => new RegExp(p))
+        : PROTECTED;
+      if (!patterns.some((re) => re.test(norm))) continue;
       const r = ruleOf("R3-protected-path");
       out.push({
         ruleId: r.id,

@@ -1,6 +1,6 @@
 {
   "name": "langgraph-arch-gate",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,14 +10,15 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "eval:router": "tsx src/cli/eval-router.ts",
-    "ci": "npm run typecheck && npm test",
+    "ci": "npm run typecheck && npm test && npm run arch:check",
     "dev:web": "vite",
     "build:web": "vite build",
     "preview:web": "vite preview --port 4173",
     "wiki:seal": "tsx scripts/wiki-seal.mts",
     "pressure": "tsx scripts/pressure.mts",
     "arch:check": "tsx scripts/arch-check.mts",
-    "report": "tsx scripts/report.mts"
+    "report": "tsx scripts/report.mts",
+    "build:cli": "esbuild src/cli/arch-gate.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/arch-gate.mjs --banner:js='#!/usr/bin/env node'"
   },
   "dependencies": {
     "@langchain/langgraph": "^0.2.0",
@@ -57,5 +58,11 @@
   "engines": {
     "node": ">=20"
   },
-  "main": "server/index.ts"
+  "main": "server/index.ts",
+  "bin": {
+    "arch-gate": "dist/arch-gate.mjs"
+  },
+  "files": [
+    "dist"
+  ]
 }

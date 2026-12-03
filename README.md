@@ -3,7 +3,7 @@
 [![Node](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
-[![Version](https://img.shields.io/badge/version-1.9.0-4f8cff)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.13.0-4f8cff)](CHANGELOG.md)
 
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
@@ -371,6 +371,41 @@ v1.8 之前，被问「你项目里大模型调用失败率多少」只能答"�
 整体 P50 152ms / P95 383ms，首字 P50 178ms / P95 454ms，额度 prompt 12.3 万 / completion 2.4 万 token。
 
 **这不是厂商 SLA**：上游是按概率抛错的模拟器，只能证明降级链有效。真上线第一步是拿真实 Key 跑一周看真实错误码分布。
+
+## 拿到别人的仓库里跑（不需要 clone 本项目）
+
+`dist/arch-gate.mjs` 是打包好的单文件（16 KB，只用 Node 内置模块）。
+拷到客户机器上直接跑，不联网、不装依赖、不动他的工程：
+
+```bash
+node arch-gate.mjs --root /path/to/repo --config arch-gate.json
+```
+
+`arch-gate.json` 写你自己仓库的分层，键是顶层目录名，值是「这一层允许 import 哪些层」：
+
+```json
+{
+  "layers": {
+    "web":      ["service", "domain"],
+    "api":      ["service", "domain"],
+    "service":  ["domain"],
+    "domain":   []
+  },
+  "protectedPaths": ["^package\\.json$", "^\\.github/"]
+}
+```
+
+- 配置里没出现的目录**不参与分层判定**，所以第一次跑不会满屏误报。
+- 有 high 违规时退出码为 `1`，可直接当 CI 门禁：`node arch-gate.mjs --root . || exit 1`
+- `--json` 输出机器可读结果，给流水线或报告用。
+- 自己构建：`npm run build:cli`（esbuild，产物仍在 `dist/`）。
+
+实测（模拟一个三层小仓库，只改一处 import）：
+
+| | 违规 | 退出码 |
+|---|---|---|
+| service 反向 import web、web 越过 api 直连 | 3 条（high 3） | 1 |
+| 把 service 那处 import 改成走 domain | 0 条 | 0 |
 
 ## 快速开始
 
