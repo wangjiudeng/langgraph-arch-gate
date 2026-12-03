@@ -6,11 +6,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { ReviewRecord } from "../domain/types";
 
-export function writeAuditLog(root: string, record: ReviewRecord): string {
+export function writeAuditLog(root: string, record: ReviewRecord, report?: string): string {
   const dir = join(root, "docs", "reviews");
   mkdirSync(dir, { recursive: true });
-  const name = `${record.decidedAt.replace(/[:.]/g, "-")}.json`;
-  const full = join(dir, name);
-  writeFileSync(full, `${JSON.stringify(record, null, 2)}\n`, "utf8");
-  return relative(root, full).split("\\").join("/");
+  const base = record.decidedAt.replace(/[:.]/g, "-");
+  const jsonPath = join(dir, `${base}.json`);
+  writeFileSync(jsonPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+  if (report) writeFileSync(join(dir, `${base}.md`), report, "utf8");
+  return relative(root, jsonPath).split("\\").join("/");
 }

@@ -1,5 +1,6 @@
 import { writeReviewPlan } from "../../infra/plan-writer";
 import { writeAuditLog } from "../../infra/review-log";
+import { renderReviewReport } from "../../domain/report";
 import type { State } from "../../domain/state";
 
 /** 节点 4：通过 —— 结论落盘，成为唯一事实源 */
@@ -16,7 +17,7 @@ export function applyNode(state: State) {
   };
 
   const path = writeReviewPlan(process.cwd(), record);
-  const audit = writeAuditLog(process.cwd(), record);
+  const audit = writeAuditLog(process.cwd(), record, renderReviewReport(record));
 
   const note =
     state.violations.length > 0
