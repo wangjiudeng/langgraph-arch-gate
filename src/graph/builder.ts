@@ -7,6 +7,7 @@ import { ArchState } from "../domain/state";
 import { scanNode } from "./nodes/scan";
 import { createArchitectNode, type ProviderSource } from "./nodes/architect";
 import { gateNode } from "./nodes/gate";
+import { checkNode } from "./nodes/check";
 import { applyNode } from "./nodes/apply";
 import { reviseNode } from "./nodes/revise";
 import { routeAfterGate } from "./edges";
@@ -46,13 +47,15 @@ export function buildGraph(options: BuildOptions = {}) {
     .addNode("scan", scanNode)
     .addNode("investigate", investigate)
     .addNode("architect", createArchitectNode(options.provider))
+    .addNode("check", checkNode)
     .addNode("gate", gateNode)
     .addNode("apply", applyNode)
     .addNode("revise", reviseNode)
     .addEdge(START, "scan")
     .addEdge("scan", "investigate")
     .addEdge("investigate", "architect")
-    .addEdge("architect", "gate")
+    .addEdge("architect", "check")
+    .addEdge("check", "gate")
     .addConditionalEdges("gate", routeAfterGate, { apply: "apply", revise: "revise" })
     .addEdge("revise", "architect")
     .addEdge("apply", END);

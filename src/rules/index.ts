@@ -3,17 +3,12 @@
  * 每条规则只回答一件事——「这条边/这个改动，越界了吗」，越界就给证据。
  */
 import type { ArchModel, Layer } from "../arch/model";
+import type { ArchRule, ArchViolation, RuleSeverity } from "../domain/contracts";
 
-export type Severity = "high" | "medium";
+export type Severity = RuleSeverity;
 
-export interface Rule {
-  id: string;
-  title: string;
+export interface Rule extends ArchRule {
   severity: Severity;
-  /** 为什么这条规则值钱：面试/评审时一句话能讲清 */
-  why: string;
-  /** 撞了之后怎么改 */
-  fix: string;
 }
 
 export const RULES: Rule[] = [
@@ -58,7 +53,7 @@ const ALLOWED: Record<Layer, Layer[]> = {
   routing: ["domain", "infra", "routing"],
   tools: ["domain", "infra", "tools", "rag"],
   obs: ["domain", "obs"],
-  graph: ["domain", "infra", "graph", "tools", "llm", "memory", "rag", "routing", "obs", "rules"],
+  graph: ["domain", "infra", "graph", "tools", "llm", "memory", "rag", "routing", "obs", "arch", "rules"],
   cli: ["domain", "infra", "graph", "tools", "llm", "memory", "rag", "routing", "obs", "config", "cli", "root", "arch", "rules"],
   root: ["domain", "infra", "graph", "tools", "llm", "memory", "rag", "routing", "obs", "config", "cli", "root"],
   test: ["domain", "infra", "graph", "tools", "llm", "memory", "rag", "routing", "obs", "config", "cli", "root", "arch", "rules", "test"],
@@ -67,14 +62,7 @@ const ALLOWED: Record<Layer, Layer[]> = {
   other: ["domain", "infra", "graph", "tools", "llm", "memory", "rag", "routing", "obs", "config", "cli", "root", "test", "other"],
 };
 
-export interface Violation {
-  ruleId: string;
-  severity: Severity;
-  file: string;
-  /** 具体证据：哪一行、哪条边 */
-  evidence: string;
-  hint: string;
-}
+export type Violation = ArchViolation;
 
 export interface CheckInput {
   model: ArchModel;

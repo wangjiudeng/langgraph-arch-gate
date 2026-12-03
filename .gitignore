@@ -6,3 +6,4 @@ docs/plan.md
 # CI 待带 workflow 权限的 token 后再入库
 .github/workflows/
 web/dist/
+docs/reviews/

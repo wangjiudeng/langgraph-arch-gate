@@ -67,3 +67,26 @@ export interface LlmProvider {
   classify(input: string, labels: string[]): Promise<LlmClassifyResult>;
   json<T>(messages: LlmMessage[], opts?: LlmChatOptions): Promise<T>;
 }
+
+/** 规则等级 */
+export type RuleSeverity = "high" | "medium";
+
+/** 一条规则：只描述约束，不含检查逻辑 */
+export interface ArchRule {
+  id: string;
+  title: string;
+  severity: RuleSeverity;
+  /** 为什么这条规则值钱 */
+  why: string;
+  /** 撞了之后怎么改 */
+  fix: string;
+}
+
+/** 一条违规：证据 + 建议，能直接给人看 */
+export interface ArchViolation {
+  ruleId: string;
+  severity: RuleSeverity;
+  file: string;
+  evidence: string;
+  hint: string;
+}

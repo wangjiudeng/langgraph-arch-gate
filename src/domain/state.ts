@@ -4,7 +4,7 @@
  */
 import { Annotation } from "@langchain/langgraph";
 import type { Approval } from "./types";
-import type { ReactDecision, ReactStep, WriteRequest } from "./contracts";
+import type { ArchViolation, ReactDecision, ReactStep, WriteRequest } from "./contracts";
 
 
 export const ArchState = Annotation.Root({
@@ -22,6 +22,14 @@ export const ArchState = Annotation.Root({
   pending: Annotation<ReactDecision | null>({ reducer: (_a, b) => b, default: () => null }),
   reactDone: Annotation<boolean>({ reducer: (_a, b) => b, default: () => false }),
   reactSummary: Annotation<string>({ reducer: (_a, b) => b, default: () => "" }),
+  /**
+   * 确定性规则跑出来的违规。不是"风险提示"——
+   * 有 high 违规时，闸门放行必须带理由，否则按驳回处理。
+   */
+  violations: Annotation<ArchViolation[]>({ reducer: (_a, b) => b, default: () => [] }),
+  /** 人放行的理由；写进审计记录，回答"谁批的、为什么批" */
+  overrideReason: Annotation<string>({ reducer: (_a, b) => b, default: () => "" }),
+
   /** Agent 想改现有页的申请单：只收集，不执行，等人放行 */
   pendingWrites: Annotation<WriteRequest[]>({ reducer: (a, b) => a.concat(b), default: () => [] }),
 });
