@@ -407,6 +407,13 @@ node arch-gate.mjs --root /path/to/repo --config arch-gate.json
 | service 反向 import web、web 越过 api 直连 | 3 条（high 3） | 1 |
 | 把 service 那处 import 改成走 domain | 0 条 | 0 |
 
+## 报告是自动出的，不是一条要人记着跑的命令
+
+评审一结束（apply 落盘那一刻），同目录就会写两份文件：`docs/reviews/<时间>.json` 和 `<时间>.md`。
+人只做两件事——**看报告、在闸门上签字**；没有「记得跑一下生成报告」这种环节。
+
+`npm run report` 只是兜底：历史记录要按新模板重出一份、或只想单独导出某次评审时用。
+
 ## 快速开始
 
 ```bash
