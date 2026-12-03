@@ -2,7 +2,7 @@
  * 三层路由：规则 → 模型分类 → 阈值兜底。
  * 输出只有四个标签，绝不自由发挥。
  */
-import type { LlmProvider } from "../llm/types";
+import type { LlmProvider } from "../domain/contracts";
 import { ALL_LABELS, FALLBACK_LABEL, matchRule, type RouteLabel } from "./rules";
 
 export interface RouteDecision {

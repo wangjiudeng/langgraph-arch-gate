@@ -7,7 +7,7 @@
  *   4. pinned 事实（关键约束）任何水位都不裁；
  *   5. 偏好只取 top 3，前提是先按 tags 硬过滤过——宁可少给，不给错。
  */
-import type { LlmMessage } from "../llm/types";
+import type { LlmMessage } from "../domain/contracts";
 import { CONSERVATIVE_RATIO, estimateTokens } from "./tokens";
 import { foldTurn } from "./extract";
 import { scoreFact } from "./score";

@@ -11,16 +11,8 @@
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
-export interface WriteRequest {
-  id: string;
-  kind: "write_doc";
-  doc: string;
-  section: string;
-  content: string;
-  reason: string;
-  /** 给人看的 diff 预览（旧行/新行各截一段） */
-  diff: string;
-}
+export type { WriteRequest } from "../domain/contracts";
+import type { WriteRequest } from "../domain/contracts";
 
 export interface ApplyResult {
   ok: boolean;

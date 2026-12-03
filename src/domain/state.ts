@@ -4,8 +4,8 @@
  */
 import { Annotation } from "@langchain/langgraph";
 import type { Approval } from "./types";
-import type { ReactDecision, ReactStep } from "../graph/react/decider";
-import type { WriteRequest } from "../tools/write";
+import type { ReactDecision, ReactStep, WriteRequest } from "./contracts";
+
 
 export const ArchState = Annotation.Root({
   requirement: Annotation<string>(),

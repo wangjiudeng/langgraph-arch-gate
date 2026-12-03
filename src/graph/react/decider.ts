@@ -8,16 +8,9 @@
  * 面试点：Agent 的自主性体现在"选哪个工具、要不要继续"，不在"能不能乱调"。
  */
 import type { LlmProvider } from "../../llm/types";
+import type { ReactDecision, ReactStep } from "../../domain/contracts";
 
-export interface ReactStep {
-  step: number;
-  tool: string;
-  input: string;
-  /** 这一步的理由，日志和前端都展示它——不然循环是个黑盒 */
-  thought: string;
-  ok: boolean;
-  output: string;
-}
+export type { ReactStep, ReactDecision } from "../../domain/contracts";
 
 export interface ReactContext {
   requirement: string;
@@ -27,10 +20,6 @@ export interface ReactContext {
   /** 可用工具名，给 LLM 决策时列清单 */
   tools: string[];
 }
-
-export type ReactDecision =
-  | { kind: "tool"; tool: string; input: string; thought: string }
-  | { kind: "done"; summary: string };
 
 export interface Decider {
   readonly name: string;
