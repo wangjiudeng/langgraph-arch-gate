@@ -5,6 +5,12 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
 [![Version](https://img.shields.io/badge/version-1.13.0-4f8cff)](CHANGELOG.md)
 
+> **方向调整（2026.12）**
+> 这个项目停在「规则闸门」这一层，不再加功能。
+> 原因很直接：它解决的那一半（查依赖是否越界）已经有成熟工具覆盖，比如 dependency-cruiser，而且做得比我全。
+> 真正缺的是后一半——**谁签字、签完怎么留证、出问题能不能追回来**。这部分的思路我搬到了 [inspection-agent](https://github.com/wangjiudeng/inspection-agent) 继续做，那边是从识别到签字到台账的完整一圈。
+> 仓库保留，代码可以跑，当作这条路走过的一步。
+
 把 AI 交付流水线里最贵的一步——**架构评审**——做成一个可暂停、可恢复、可追溯的 LangGraph 工作流。
 
 > AI 写代码很快，但「写完不敢信」。真正卡住落地的不是生成能力，而是 **谁来确认、依据是什么、出问题能不能追回来**。这个项目把这三件事工程化。
